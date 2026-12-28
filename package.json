@@ -1,0 +1,44 @@
+{
+  "name": "codex-for-agy",
+  "version": "1.0.0",
+  "description": "通过 Antigravity 原生插件向本机 Codex 委派任务",
+  "type": "module",
+  "bin": {
+    "codex-for-agy": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "private": true,
+  "files": [
+    "dist",
+    "config.example.json",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.json",
+    "typecheck:test": "tsc -p tsconfig.test.json",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "check": "npm run build && npm run typecheck:test && npm test",
+    "package:plugin": "npm run build && node scripts/package-plugin.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  },
+  "bundledDependencies": [
+    "@modelcontextprotocol/sdk",
+    "zod"
+  ]
+}

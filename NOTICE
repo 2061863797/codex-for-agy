@@ -1,0 +1,11 @@
+codex-for-agy
+Copyright (c) 2026 2061863797
+MIT License, see LICENSE.
+
+Task management and delegation rules adapted from antigravity-mcp 2.1.3
+https://github.com/2061863797/antigravity-mcp
+Copyright (c) 2026 2061863797, MIT License.
+
+Bundled third-party runtime dependencies retain their own license texts and
+copyright notices in node_modules. Codex and Antigravity are separate products
+and are not distributed with this package.

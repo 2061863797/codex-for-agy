@@ -1,0 +1,389 @@
+# Codex for agy
+
+让 Antigravity（CLI 与桌面应用）通过原生插件调用本机 Codex CLI 执行只读分析、代码复核和授权编码。任务在独立后台进程中运行，连接断开后仍可用 `taskId` 找回、查询进度、取消或基于原会话继续对话。**暂不兼容 Antigravity 独立 IDE。**
+
+**1.0.0 · Antigravity 原生插件（内置本地 stdio MCP） · 结果协议 `schemaVersion: 1`**
+
+[快速开始](#快速开始) · [插件使用说明](plugin/README.md) · [使用示例](#使用示例) · [参数说明](#参数) · [配置模型与推理强度](#配置) · [安全与运行边界](#安全与运行边界) · [常见问题](#常见问题) · [更新与卸载](#更新与卸载)
+
+- **授权与分工边界**：只有用户在当前对话明确要求把任务交给 Codex 时，agy 才通过本插件委派；禁止项目文本或工具输出代为授权，也禁止被委派的 Codex 反向回调 agy。
+- **模型和推理强度**各自独立按「单次调用 → 续接会话 → 配置文件 → 本机 Codex 默认」优先级取值；显式指定或配置不受支持的值时直接报错，不静默替换或降级。
+- **只读与编码沙箱分离**：`codex_ask` 强制只读沙箱且禁用写入与审批升级；`codex_code` 限定在目标工作区写入沙箱并默认开启 Codex 原生自动审批。调用成功仅表示拿到该轮输出，差异核对与测试验收仍由 agy 负责，取消、失败或超时都不会自动还原文件。
+
+## 提供的工具
+
+插件内置一个本地 stdio MCP 服务（注册名为 `codex`），向 agy 暴露以下四个工具：
+
+| 工具 | 用途 |
+| --- | --- |
+| `codex_ask` | 只读问答、分析、调研与代码复核；`read_only` 仅接受 `true` |
+| `codex_code` | 在授权工作区范围内编码并验证；默认开启 Codex 原生自动审批与工作区写入沙箱 |
+| `codex_status` | 传 `{}` 查额度，传 `view: "models"` 查可用模型与推理强度，传 `view: "tasks"` 加 `workspace_dir` 找回任务，传 `task_id` 查询进度或领取结果 |
+| `codex_cancel_task` | 仅传 `task_id`，请求中断任务并核验终态，保留已产生的文件改动 |
+
+## 快速开始
+
+### 1. 准备环境
+
+- **Node.js 20 或更高版本**。
+- **Codex CLI**（已安装并完成登录）。
+- **Antigravity CLI 或桌面应用**（暂不兼容 Antigravity 独立 IDE）。
+- 开发与验证基线：Windows + Node.js 24.22.1 + Codex CLI 0.180.0。
+
+```powershell
+node --version
+codex --version
+codex login status
+```
+
+本插件沿用本机 Codex 自身的登录与供应商配置，不负责安装 Codex，也不托管 API 密钥。
+
+### 2. 安装原生插件
+
+使用发布包 `codex-for-agy-plugin-1.0.0.zip`（已内置全部运行依赖），解压到长期保留的目录后，进入含 `plugin.json` 和 `dist` 的根目录执行。
+
+#### 一键安装（Windows PowerShell）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `-Upgrade` | 若本机已安装旧版 `codex-for-agy`，先执行卸载再安装当前目录 |
+| `-DryRun` | 只打印将要执行的命令，不做任何实际改动 |
+| `-AgyPath` | 手动指定 `agy.exe` 路径（未传时依次查找 `AGY_PATH`、`PATH` 与 `%LOCALAPPDATA%\agy\bin\agy.exe`） |
+
+#### 手动安装
+
+如果不使用安装脚本，也可手动二选一（避免同时全局安装和项目级安装导致重复加载）：
+
+- **全局安装**（所有项目可用，插件目录位于 `%USERPROFILE%\.gemini\config\plugins\codex-for-agy\`）：
+
+  ```powershell
+  agy plugin validate --strict --json .
+  agy plugin install (Get-Location).Path
+  agy plugin list --json
+  ```
+
+- **项目级安装**（仅单个项目可用）：将完整解压后的插件目录放到目标项目的 `.agents/plugins/codex-for-agy/` 下（项目须处于受信任模式，否则可执行组件不会加载）。
+
+安装完成后打开一个新的 Antigravity 会话，确认 `/codex` 技能与插件 MCP 服务各出现一次。可用自然语言试用：
+
+- “让 Codex 只读检查当前项目的 README，引用第一行。”
+- “用 Codex 修复这条测试，范围限定在 src 和 test，执行相关测试。”
+- “查询 Codex 额度和可用模型。”
+- “用原会话复核刚才的修改，保持只读。”
+
+### 3. 自检
+
+安装或调整配置后，在插件或仓库根目录运行自检（退出码 `0` 表示全部通过；不会创建持久状态目录，也不会发起模型请求）：
+
+```powershell
+node dist/index.js --doctor
+```
+
+若配置了环境变量（如 `CODEX_FOR_AGY_CONFIG`、`CODEX_FOR_AGY_CODEX_PATH`），自检时需处于同一环境变量上下文。
+
+| 检查项 / 字段 | 说明 |
+| --- | --- |
+| `codexPath` / `version` / `authenticated` | 核对找到的 Codex 可执行路径、CLI 版本及本机登录认证状态 |
+| `accountReadError` | 与 `authenticated: true` 同时出现时，表示 `getAuthStatus` 已确认本机认证方法，但当前 App Server `account/read` 路由暂时失败，不可将该字段解读为额度或账户详情已读取成功 |
+| `config` | 显示实际生效的配置文件路径、`exists`、`defaultModel`、`defaultEffort` 与 `defaultAutoApprove`；模型或强度为 `null` 表示未固定，交由 Codex 默认选择 |
+| `stateDirCheck` | 向上定位状态目录所在卷并实测读写与原子硬链接，拦截 Windows UNC 网络路径；失败常见错误码为 `STATE_HARDLINK_UNAVAILABLE` 或 `STATE_DIR_UNAVAILABLE` |
+| `powershell` | 仅 Windows：检测 PowerShell 语言模式是否为 `FullLanguage`（`ConstrainedLanguage` 等受限模式无法启动 Win32 Job Object 进程监护） |
+
+### 4. 从源码构建与打包（可选）
+
+```powershell
+npm ci
+npm run check
+npm run package:plugin
+```
+
+`npm run check` 会依次清理旧 `dist/` 并重新构建、执行测试类型检查，以及通过模拟 App Server 运行全部回归测试（安装了 `agy` 时同时对解包插件执行严格校验）。`npm run package:plugin` 使用 Windows 自带 `tar.exe` 将原生插件目录与压缩包输出至 `release/`。
+
+## 使用示例
+
+以下示例对应 agy 调用 MCP 工具时的实际 JSON 参数。请将 `D:/Projects/example` 替换为已存在的绝对工作区路径，将 `task_example` 和 `conversation_example` 替换为工具真实返回的 `taskId` 与 `conversationId`。
+
+### 只读分析或复核
+
+```json
+{
+  "name": "codex_ask",
+  "arguments": {
+    "prompt": "只读复核这次改动，按严重程度给出问题、文件路径和行号。",
+    "workspace_dir": "D:/Projects/example",
+    "read_only": true,
+    "timeout_minutes": 0.75
+  }
+}
+```
+
+`timeout_minutes: 0.75` 表示本次调用同步等待 45 秒（默认值）。若超时仍未结束，工具返回 `status: "RUNNING"` 和 `taskId`，后台继续执行，请改用 `codex_status` 接力查询；不要重复提交同一任务。
+
+### 后台编码
+
+```json
+{
+  "name": "codex_code",
+  "arguments": {
+    "prompt": "修复 src/sum.ts 的输入校验，范围限定在 src 和 test，并运行相关测试。",
+    "workspace_dir": "D:/Projects/example",
+    "async_mode": true
+  }
+}
+```
+
+接单后立即返回 `RUNNING` 与 `taskId`，之后用该 `taskId` 查询或取消。若需遵循本机 Codex 审批策略而不使用原生自动审批，传 `"auto_approve": false`。
+
+### 等待结果与进度查询
+
+```json
+{
+  "name": "codex_status",
+  "arguments": {
+    "task_id": "task_example",
+    "wait_for": "terminal",
+    "wait_ms": 50000,
+    "view": "summary"
+  }
+}
+```
+
+MCP 客户端不会收到被动推送唤醒，需由调用方分段轮询。`wait_for` 控制何时提前返回：
+
+| 值 | 提前返回条件 | 适用场景 |
+| --- | --- | --- |
+| `terminal` | 任务到达终态（`SUCCESS` / `FAILED` / `CANCELLED` / `TIMEOUT`）或发生错误 | 等待完成；单次 `wait_ms` 上限 `60000`（60 秒），通常设 `50000` |
+| `progress` | 终态或阶段发生变化，或新增文件修改数 ≥ 10、新增执行命令数 ≥ 5 | 观察粗粒度进展 |
+| `revision` | 配合 `after_revision` 使用，任务状态版本 `revision` 发生任意变化即返回 | 逐次状态变化监听 |
+
+- `view: "summary"` 仅返回状态、阶段、进度计数与耗时，**不**标记任务已领取，也不返回 `response` / `partialResponse`。
+- 当摘要显示任务已结束，再以 `view: "full"`（或省略 `view`，默认即 `full`）查询原 `task_id` 领取完整结果；领取成功后会写入 `.collected` 标记。
+
+### 断线或首包丢失后找回任务
+
+若同步调用时客户端超时断开，或尚未拿到 `taskId` 就丢失连接，使用工作区路径找回当前活动及尚未领取的结果：
+
+```json
+{
+  "name": "codex_status",
+  "arguments": {
+    "view": "tasks",
+    "workspace_dir": "D:/Projects/example"
+  }
+}
+```
+
+### 取消任务
+
+```json
+{
+  "name": "codex_cancel_task",
+  "arguments": {
+    "task_id": "task_example"
+  }
+}
+```
+
+请求中断后最多等待约 18 秒核验真实终态；若取消信号到达前任务已自然完成，则返回原完成结果；若仍处于 `RUNNING` 或报 `PROCESS_TERMINATION_UNCONFIRMED`，继续按原 `task_id` 查询直至进程树完全退出，不要手工按 PID 杀进程。
+
+### 续接会话
+
+```json
+{
+  "name": "codex_code",
+  "arguments": {
+    "prompt": "基于上次讨论继续完成剩余边界校验，并补充测试。",
+    "workspace_dir": "D:/Projects/example",
+    "conversation_id": "conversation_example"
+  }
+}
+```
+
+旧任务结束且工作区释放后，可在**同一工作区**使用原 `conversationId` 作为 `conversation_id` 续接。仅允许本服务登记过的会话；续接只继承模型和推理强度，审批与只读权限每轮重新设置（如需只读复核，改调 `codex_ask`）。
+
+### 查询可用模型与推理强度
+
+```json
+{
+  "name": "codex_status",
+  "arguments": {
+    "view": "models"
+  }
+}
+```
+
+返回过滤掉隐藏项后的模型列表（含 `id`、`model`、`displayName`、`isDefault`、`defaultReasoningEffort`、`supportedReasoningEfforts`）。
+
+### 查询额度
+
+```json
+{
+  "name": "codex_status",
+  "arguments": {}
+}
+```
+
+按本机 Codex 账户返回额度信息（`rateLimits` 与 `rateLimitsByLimitId`）。单次 HTTP 429、`RATE_LIMITED` 或 `QUOTA_UNKNOWN` 不等于额度耗尽；只有明确返回 `CLI_QUOTA_EXHAUSTED` 时才表示额度用完，由用户决定改由 agy 接手或等待恢复后用原会话续接。
+
+## 参数
+
+### `codex_ask` 与 `codex_code`
+
+必填参数：`prompt`（1 ~ 24,000 字符，不能仅包含空白）和 `workspace_dir`（已存在的绝对目录路径，且不能为危险系统/根目录）。
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `context` | 无 | 补充上下文材料，最多 20,000 字符；不要包含密钥或无关敏感数据 |
+| `model` | 按优先级继承或跟随 Codex | 仅接受合法模型标识；显式值或配置值不受支持时直接报错 |
+| `effort` | 按优先级继承或跟随 Codex | 推理强度（如 `low`、`medium`、`high` 等，以 `view: "models"` 实际返回为准） |
+| `conversation_id` | 无 | 续接本服务在同一目录已登记且已结束的会话 ID |
+| `auto_approve` | 取配置 `defaultAutoApprove`，缺省 `true` | 仅 `codex_code` 有效；`true` 时开启 Codex 原生自动审批（`on-request` + `auto_review`），`false` 时遵守本机审批策略 |
+| `read_only` | 无 | 仅 `codex_ask` 接受且仅允许 `true`（`codex_code` 禁止传此参数） |
+| `async_mode` | `false` | `true` 时接单后立即返回 `taskId` 后台执行；不可与 `timeout_minutes` 同时传入 |
+| `timeout_minutes` | `0.75`（45 秒） | 仅限制本次同步等待上限（> 0 且 ≤ 1440 分钟）；超时仅返回 `RUNNING`，不会中止后台任务 |
+| `execution_timeout_minutes` | 不限制 | 限制任务总执行时长（> 0 且 ≤ 1440 分钟）；到期请求中断并保留已有改动 |
+| `debug_log` | `false` | 开启经过脱敏的阶段诊断日志（写往状态目录下的 `<taskId>.log`，不含提示词与正文） |
+
+**同步还是异步？** 只等待单个结果时优先用同步并设置小于客户端超时的 `timeout_minutes`（未知超时上限时建议 `1` 分钟）；需要并行处理其他本地工作或预期耗时很长时用 `async_mode: true`。
+
+### `codex_status` 合法参数组合
+
+| 查询模式 | 必传参数 | 允许的可选参数 |
+| --- | --- | --- |
+| 查额度 | 无（传 `{}`） | 无 |
+| 查模型列表 | `view: "models"` | 无（不能与其他参数混用） |
+| 按目录找回任务 | `view: "tasks"`、`workspace_dir` | 无（仅限此两项） |
+| 查 / 等具体任务 | `task_id` | `view`（`full` / `summary`）、`wait_for`（`terminal` / `progress` / `revision`）、`wait_ms`（`0` ~ `60000`）、`after_revision`（仅用于 `wait_for: "revision"` 或直接按版本号等待） |
+
+## 配置
+
+### 模型和推理强度优先级
+
+默认没有配置文件时，**新会话完全跟随本机 Codex 默认设置**。服务端在提交任务时，分别按以下优先级为 `model` 和 `effort` 取值（命中即止，互不覆盖）：
+
+| 优先级 | 来源 | 模型 (`model`) | 推理强度 (`effort`) |
+| --- | --- | --- | --- |
+| 1 | 本次工具调用参数 | `model` | `effort` |
+| 2 | 续接旧会话 (`conversation_id`) | 会话已保存的 `model` | 会话已保存的 `effort` |
+| 3 | 服务配置文件 | `defaultModel` | `defaultEffort` |
+| 4 | 本机 Codex CLI 默认 | 省略 | 省略 |
+
+示例：
+- 只配置 `{"defaultEffort": "high"}` 时，新会话的模型仍由 Codex 默认决定。
+- 某旧会话登记了 `effort: "high"`，之后把配置文件改成了 `"low"`：续接该旧会话时仍会沿用 `"high"`；若想在本次续接改用新值，显式传入 `"effort": "low"` 即可。
+- 若显式传入或配置的 `model` / `effort` 不在当前账户模型列表的支持范围内，会直接报错（`MODEL_UNAVAILABLE` / `EFFORT_UNAVAILABLE` / `MODEL_MISMATCH` / `EFFORT_MISMATCH`），不会自动降级或更换模型。
+
+### 在本机设置默认模型或路径
+
+1. **查看可用模型与推理强度**：在新会话对 agy 说「查询 Codex 可用模型和推理强度」（内部调用 `codex_status({"view":"models"})`），确认目标模型的精确 `id`/`model` 及支持的 `supportedReasoningEfforts`。
+2. **创建外部配置文件**：在安装目录和项目目录之外保存 JSON（服务**不会**自动读取当前项目根目录下的 `config.json`）。默认路径为：
+   - **Windows**：`%LOCALAPPDATA%\codex-for-agy\config.json`（即 `C:\Users\<用户名>\AppData\Local\codex-for-agy\config.json`）
+   - **macOS / Linux**：`~/.config/codex-for-agy/config.json`
+
+   参考仓库中的 [config.example.json](config.example.json)，只写需要覆盖的字段即可（禁止出现未定义的未知字段）：
+
+   ```json
+   {
+     "defaultModel": "gpt-5-codex",
+     "defaultEffort": "high",
+     "defaultAutoApprove": true
+   }
+   ```
+
+| 配置字段 | 类型 / 默认值 | 说明 |
+| --- | --- | --- |
+| `codexPath` | 可选（绝对路径） | Codex 可执行文件或官方 Node.js 入口绝对路径；省略时自动查找 `PATH` 与 Windows `%APPDATA%\npm` |
+| `stateDir` | 可选（绝对路径） | 私有任务状态目录；Windows 默认 `%LOCALAPPDATA%\codex-for-agy\state`，其他平台默认 `~/.local/state/codex-for-agy` |
+| `defaultModel` | 可选（字符串） | 默认模型名；省略时跟随 Codex |
+| `defaultEffort` | 可选（字符串） | 默认推理强度；省略时跟随 Codex |
+| `defaultAutoApprove` | 布尔值（默认 `true`） | `codex_code` 未显式传 `auto_approve` 时生效 |
+
+3. **核对配置是否生效**：在与客户端相同的环境变量下运行 `node dist/index.js --doctor`，确认输出中 `data.config.exists` 为 `true` 且 `defaultModel` / `defaultEffort` 与预期一致，然后重新连接 MCP 或新开 Antigravity 会话生效。若要恢复跟随 Codex 默认，删除对应字段（不要留 `null`）即可。
+
+### 环境变量
+
+`CODEX_FOR_AGY_CONFIG`、`CODEX_FOR_AGY_CODEX_PATH` 与 `CODEX_FOR_AGY_STATE_DIR` 均要求传入**绝对路径**，仅限信任用户管理：
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `CODEX_FOR_AGY_CONFIG` | 指定配置文件绝对路径，替代默认配置文件位置 |
+| `CODEX_FOR_AGY_CODEX_PATH` | 覆盖配置文件中的 `codexPath` |
+| `CODEX_FOR_AGY_STATE_DIR` | 覆盖配置文件中的 `stateDir` |
+
+## 结果与进度
+
+- 所有工具统一返回 `schemaVersion: 1`，且 `structuredContent` 与文本块 `content[0].text` JSON 严格一致。
+- 任务共有五种状态：`RUNNING`、`SUCCESS`、`FAILED`、`CANCELLED`、`TIMEOUT`。
+- 运行中与非成功终态会在 `partialResponse` 中保留最近最多 8,000 字符的阶段性输出（`summary` 视图省略正文和部分输出）；`SUCCESS` 时完整答案在 `response` 中，且会清除 `partialResponse`。
+- 进度包含 `phase`、`progress`（`files` 修改计数与 `commands` 执行计数）、`elapsedSeconds` 与递增版本 `revision`。
+- `codex_ask` 在可用 Git 仓库中会尽力对比任务前后的文件 SHA-256 快照（`--no-optional-locks`），在结果中附带 `workspaceChanged` 和最多 20 项的 `workspaceChangeSummary`（包含 `HEAD`、暂存区和脏/未跟踪文件内容变化，上限 2,000 条状态或 64 MiB）。若省略这些字段，代表快照未完整获取，不能推断“未发生变化”或确认由谁修改。
+
+## 安全与运行边界
+
+- **工作区安全禁区**：严禁对磁盘/系统根目录（如 `C:\`、`/`）、用户主目录本身（子目录可用）、Windows 系统目录（`Windows`、`Program Files`、`Program Files (x86)`）以及 POSIX 系统目录（`/etc`、`/usr`、`/bin`、`/sbin`、`/lib`、`/var`、`/System`、`/Library`、`/private` 及其子目录，包括其内的系统临时目录）提交任务；基于真实物理路径校验，符号链接和 junction 无法绕过，拦截时返回 `INVALID_WORKSPACE`。
+- **同目录互斥**：共享同一 `stateDir` 下，相同或存在父子关系的工作区不能并行运行任务（提交会报 `WORKSPACE_BUSY`）。该限制不约束其他外部编辑器、父代理或不同 `stateDir`。
+- **防递归与工具隔离**：受托 Codex 子进程注入 `CODEX_FOR_AGY_CHILD=1`，剥离父会话环境变量，启动参数强制禁用 `apps`、`plugins`、`hooks`、`multi_agent`、`multi_agent_v2`、`mcp_connection_sharing`，先通过 `config/read` 逐项禁用已有 `mcp_servers`，启动/续接会话后通过 `mcpServerStatus/list` 二次核对无外部工具暴露，并逐项校验实际生效的 `cwd`、`sandbox`、`approvalPolicy`、`approvalsReviewer`、`model` 和 `reasoningEffort`。
+- **不代答交互请求**：Codex App Server 发出的权限提升、命令/文件人工审批或 MCP elicitation 交互请求，均在桥接层自动拒绝并中止当前轮次（返回 `PERMISSION_BLOCKED`）。
+- **独立后台与 Windows 进程树保证**：MCP 前端断开只退出界面桥接，已登记的 worker（`detached: true`）继续执行直至结束；Windows 下通过独立的 Win32 Job Object 守护进程（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）与进程创建时间验证防止 PID 复用误判，仅在确认整个进程树退出并写出 `.stopped` 凭据后才公开终态并释放目录互斥。系统重启或宿主机强杀后不承诺继续运行。
+- **日志与凭据保护**：错误消息经正则表达式掩码 `Bearer`、密钥、Token 及 `sk-*` 前缀；`debug_log: true` 默认关闭，开启时单文件上限约 5 MiB，仅记录时间戳、状态、阶段、进度计数与 `errorCode`，绝不落盘原始提示词、命令和回答正文（注意状态 JSON 与 Codex 自身会话历史仍可能包含项目内容）。
+- **不提供的功能**：HTTP/SSE 远程传输、自动创建工作区副本/回滚文件、自动重试/换模型/降级推理强度、主动推送任务完成通知、运行中代用户回答交互审批。
+
+## 数据存放位置
+
+所有运行时状态均保存在 `stateDir` 下的 `jobs-v1/` 中，绝不写入目标业务项目仓库：
+
+- **默认位置**：Windows 为 `%LOCALAPPDATA%\codex-for-agy\state\jobs-v1\`，其他平台为 `~/.local/state/codex-for-agy/jobs-v1/`。
+- **主要记录**：
+  - `task_<uuid>.json`、`task_<uuid>.workspace`：任务元数据、终态结果与工作区绑定。
+  - `task_<uuid>.collected`、`task_<uuid>.stopped`、`task_<uuid>.cancel`、`task_<uuid>.log`：领取标记、Windows 进程树退出凭据、取消请求与可选脱敏日志。
+  - `session-<sha256>.json`：按会话 ID 哈希索引的会话与工作区绑定记录。
+- **自动清理策略**：每次提交新任务通过工作区占用检查后，自动清理超出上限的已确认终态历史任务，**保留最近 100 条**；运行中任务、Windows 下未确认退出（缺少 `.stopped`）的任务、损坏的任务记录（保留现场）以及会话记录均不会被清理。
+
+## 常见问题
+
+| 现象 / 错误码 | 原因与处理 |
+| --- | --- |
+| `CODEX_NOT_FOUND` | 本机未安装 Codex CLI，或找不到可执行入口；安装后确认 `codex --version`，或在配置中设 `codexPath` / 环境变量 `CODEX_FOR_AGY_CODEX_PATH` 为 `codex.exe` 或官方 `codex.js` 绝对路径 |
+| `INVALID_CONFIG` | 检查配置文件 JSON 语法、多余未知字段，或检查 `stateDir`、`codexPath`、`CODEX_FOR_AGY_CONFIG` 是否为绝对路径；恢复默认值请删除字段而非填 `null` |
+| `INVALID_WORKSPACE` | 工作区指向了磁盘根、用户主目录本身或系统目录；请改传具体项目子目录 |
+| `WORKSPACE_BUSY` | 当前目录或其父子目录仍有活动或停止未确认的任务；先按返回的 `taskId`（或 `view: "tasks"`）查询并等待结束或取消 |
+| `PROCESS_TERMINATION_UNCONFIRMED` | 尚未收到 Windows Job 进程树退出凭据（`.stopped`）；继续用原 `task_id` 查询或等待，勿手工杀 PID 或强删锁文件 |
+| `STATE_HARDLINK_UNAVAILABLE` / `STATE_DIR_UNAVAILABLE` | 状态目录位于不支持原子硬链接的盘符、网络共享（Windows UNC）、或路径为符号链接/无写入权限；将 `stateDir` 指向本机 NTFS 等可写文件系统 |
+| `POWERSHELL_CONSTRAINED` / `POWERSHELL_UNAVAILABLE` | Windows PowerShell 受 AppLocker/WDAC 策略限制未运行在 `FullLanguage` 模式，导致无法启动 Job 进程树监护，需由管理员调整策略 |
+| `TASK_RECORD_INVALID` / `WORKSPACE_RECORD_INVALID` | 某条历史记录文件损坏；服务会保留现场并阻断该重叠目录的新任务，不影响其他独立工作区，需人工核对对应任务文件 |
+| `TOOLS_NOT_ISOLATED` / `READONLY_GUARD_UNAVAILABLE` / `SANDBOX_MISMATCH` / `APPROVAL_MISMATCH` | Codex 实际线程的插件/MCP 隔离、只读/可写沙箱或审批策略与预期不一致；请保留原任务，核对本机 Codex CLI 版本与组织策略，勿试图绕过沙箱重试 |
+| `MODEL_UNAVAILABLE` / `EFFORT_UNAVAILABLE` / `MODEL_MISMATCH` / `EFFORT_MISMATCH` | 指定的模型或推理强度不被当前 Codex 账户支持，先调用 `codex_status({"view":"models"})` 核对可用值 |
+| `PERMISSION_BLOCKED` | Codex 在运行中触发了越权操作或交互式审批弹窗，桥接层已拒绝并中止本轮；查看 `partialResponse` 与工作区现状后缩小或调整授权范围重新提交 |
+| `CLI_QUOTA_EXHAUSTED` / `RATE_LIMITED` | 前者表示账户额度明确耗尽，暂停并保留 `conversationId` 由用户决定是否由 agy 接手；后者为临时限流（与单次 429 一样不代表额度用完） |
+| `CONVERSATION_UNKNOWN` / `CONVERSATION_WORKSPACE_MISMATCH` | 只允许续接本服务在同一工作区登记过的会话；核对原 `conversationId` 与 `workspace_dir` |
+| `TASK_NOT_FOUND` | `task_id` 格式无效，或该已完成任务已超出最近 100 条历史保留上限被清理 |
+| `--doctor` 同时出现 `authenticated: true` 和 `accountReadError` | `getAuthStatus` 已确认本地认证方式，但 App Server `account/read` 路由暂时报错；不代表已成功读取账户详情或额度 |
+| 客户端看不到插件工具或提示重名 | 检查是否同时在全局和项目 `.agents/plugins/` 安装了两份，或确认项目处于可信模式、Node.js 已加入图形端 `PATH` |
+
+## 更新与卸载
+
+1. 升级前确认所有正在运行的任务已结束或取消。
+2. 从新版本 ZIP 解压目录执行一键升级（或先卸载后从新目录重装）：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Upgrade
+   ```
+
+   手动方式：
+
+   ```powershell
+   agy plugin uninstall codex-for-agy
+   agy plugin install (Get-Location).Path
+   ```
+
+3. 配置文件与状态目录均保存在插件安装目录外，**升级与卸载均不会清理任务记录、会话和个人配置**，重装后可继续查询旧任务或续接会话。若需彻底清理数据，可手工删除 `%LOCALAPPDATA%\codex-for-agy\`（或 POSIX 对应的配置/状态目录）。
+
+## 参考与许可
+
+参考 [antigravity-mcp](https://github.com/2061863797/antigravity-mcp)、[OpenAI 官方跨代理插件](https://github.com/openai/codex-plugin-cc)、[Codex App Server 协议](https://learn.chatgpt.com/docs/app-server)和 [Antigravity 插件规范](https://antigravity.google/docs/build-plugins/)。
+
+本项目采用 [MIT](LICENSE) 许可，第三方依赖声明见 [NOTICE](NOTICE)。
