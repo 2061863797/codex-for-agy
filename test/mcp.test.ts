@@ -114,7 +114,8 @@ test('stdio 发现四个工具，严格校验权限、等待参数与查询模�
   assert.equal(tools.find(x => x.name === 'codex_code')?.annotations?.destructiveHint, true);
   const args = { workspace_dir, prompt: 'task' };
   for (const bad of [
-    { ...args, read_only: false }, { ...args, prompt: '    ' }, { ...args, workspace_dir: '.' },
+    { ...args, read_only: false }, { ...args, auto_approve: true }, { ...args, auto_approve: false },
+    { ...args, prompt: '    ' }, { ...args, workspace_dir: '.' },
     { ...args, prompt: 'a'.repeat(24001) }, { ...args, context: 'b'.repeat(20001) },
     { ...args, execution_timeout_minutes: 1441 }, { ...args, timeout_minutes: 0 },
     { ...args, async_mode: true, timeout_minutes: 1 }, { ...args, cli_mode: 'plan' }

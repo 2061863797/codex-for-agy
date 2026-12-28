@@ -10,15 +10,10 @@ export function pidExists(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
 }
-export function rememberIdentity(pid: number, createdAt?: string, failure?: string): void {
+function rememberIdentity(pid: number, createdAt?: string, failure?: string): void {
   cache.delete(pid); cache.set(pid, { createdAt, checkedAt: Date.now(), failure });
   if (cache.size > 1024) cache.delete(cache.keys().next().value!);
   if (pid === process.pid && createdAt) selfCreatedAt = createdAt;
-}
-// 只描述刚刚判为 UNKNOWN 的那次核对，不额外探测，也不返回 PowerShell 命令或输出。
-export function identityDiagnostic(pid: number, expected?: string): string {
-  const reason = expected ? cache.get(pid)?.failure ?? 'PROBE_UNAVAILABLE' : 'MISSING_CREATION_TIME';
-  return 'pid=' + pid + ' ' + reason;
 }
 function probeCreatedAt(pid: number, onDiagnostic?: (message: string) => void) {
   onDiagnostic?.('Windows identity read started: ' + pid);
@@ -50,7 +45,7 @@ export function captureCreatedAt(pid: number, onDiagnostic?: (message: string) =
   rememberIdentity(pid, result.createdAt, result.failure);
   return result.createdAt;
 }
-export function knownCreatedAt(pid: number): string | undefined {
+function knownCreatedAt(pid: number): string | undefined {
   return cache.get(pid)?.createdAt ?? captureCreatedAt(pid);
 }
 export function requireSelfIdentity(): string | undefined {

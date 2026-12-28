@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -52,6 +52,8 @@ interface Pending {
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
 }
+
+const clientVersion: string = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 
 export class Rpc {
   readonly bin: string;
@@ -163,7 +165,7 @@ export class Rpc {
   }
 
   async start(): Promise<string> {
-    const init = await this.call('initialize', { clientInfo: { name: 'codex-for-agy', version: '1.0.0', title: 'Codex for agy' } });
+    const init = await this.call('initialize', { clientInfo: { name: 'codex-for-agy', version: clientVersion, title: 'Codex for agy' } });
     this.send({ method: 'initialized', params: {} });
     return str(init.userAgent).split(' ').slice(0, 3).join(' ');
   }

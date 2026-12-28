@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { cancelTask, pruneTasks, submitTask, taskStatus } from '../src/tasks/index.js';
 import { pidExists, requireSelfIdentity } from '../src/tasks/identity.js';
 import { stopped } from '../src/tasks/job.js';
-import { directory, MAX_COMPLETED_TASKS, POSIX_SYSTEM_DIRECTORIES, TASK_ARTIFACTS, validateWorkspaceSafety } from '../src/tasks/store.js';
+import { directory, MAX_COMPLETED_TASKS, POSIX_SYSTEM_DIRECTORIES, TASK_ARTIFACTS, validateWorkspaceSafety, write } from '../src/tasks/store.js';
 import type { Config, ToolResult } from '../src/types.js';
 
 function fixture(t: TestContext) {
@@ -259,4 +259,33 @@ test('清理超出上限的已确认历史任务，保留最新 100 条与运行
   if (unconfirmed) assert.equal(fs.existsSync(unconfirmed.file + '.json'), true);
   assert.equal(fs.readFileSync(corruptFile + '.json', 'utf8'), 'invalid');
   assert.equal(fs.existsSync(sessionFile), true);
+});
+
+test('directory() 拦截符号链接和 UNC 状态目录，write() 在瞬时 EPERM 后自动重试成功', t => {
+  const { dir, cwd } = fixture(t);
+  const linkedState = path.join(dir, 'linked-state');
+  fs.symlinkSync(cwd, linkedState, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => directory({ stateDir: linkedState, defaultAutoApprove: true }),
+    err => (err as { code?: string }).code === 'STATE_DIR_UNAVAILABLE');
+
+  if (process.platform === 'win32') {
+    assert.throws(() => directory({ stateDir: '\\\\server\\share\\state', defaultAutoApprove: true }),
+      err => (err as { code?: string }).code === 'STATE_HARDLINK_UNAVAILABLE');
+  }
+
+  const target = path.join(dir, 'retry-write.json');
+  const originalRename = fs.renameSync;
+  let failedOnce = false;
+  t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (!failedOnce && String(to) === target) {
+      failedOnce = true;
+      const err = new Error('transient lock') as NodeJS.ErrnoException;
+      err.code = 'EPERM';
+      throw err;
+    }
+    return originalRename(from, to);
+  });
+  assert.equal(write(target, { ok: true }), true);
+  assert.equal(failedOnce, true);
+  assert.equal(fs.readFileSync(target, 'utf8'), '{"ok":true}');
 });

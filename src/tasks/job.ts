@@ -42,7 +42,8 @@ public static class WorkerJob {
                 BitConverter.GetBytes(0x2000).CopyTo(limits, 16); // KILL_ON_JOB_CLOSE
                 if (!SetInformationJobObject(job, 9, limits, (uint)limits.Length)
                     || !AssignProcessToJobObject(job, handle)) throw new Win32Exception();
-                File.WriteAllText(file + ".armed", token);
+                File.WriteAllText(file + ".arming", token);
+                File.Move(file + ".arming", file + ".armed");
                 var stop = DateTime.MaxValue;
                 while (!worker.WaitForExit(100)) {
                     if (stop == DateTime.MaxValue && (File.Exists(file + ".cancel")
@@ -95,7 +96,9 @@ export async function armJob(file: string, token: string, deadline?: number): Pr
       const detail = fs.existsSync(file + '.job-error') ? fs.readFileSync(file + '.job-error','utf8') : watcher.exitCode;
       throw new Error('Windows Job 初始化失败 ' + detail);
     }
-    if (fs.existsSync(file + '.armed') && fs.readFileSync(file + '.armed','utf8') === token) return;
+    try {
+      if (fs.lstatSync(file + '.armed').isFile() && fs.readFileSync(file + '.armed', 'utf8') === token) return;
+    } catch { /* 等待原子发布完成 */ }
     await sleep(25);
   }
   throw new Error('Windows Job 初始化超时');

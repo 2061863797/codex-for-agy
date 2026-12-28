@@ -21,7 +21,7 @@ export const taskIdPattern = /^task_[0-9a-f-]{36}$/;
 export const MAX_COMPLETED_TASKS = 100;
 export const TASK_ARTIFACTS = [
   '.workspace', '.json', '.launch', '.cancel', '.collected',
-  '.log', '.armed', '.stopping', '.stopped', '.job-error'
+  '.log', '.arming', '.armed', '.stopping', '.stopped', '.job-error'
 ] as const;
 export const POSIX_SYSTEM_DIRECTORIES = ['/etc', '/usr', '/bin', '/sbin', '/lib', '/var', '/System', '/Library', '/private'] as const;
 const session = z.object({ ...settings, conversationId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/) });
@@ -119,16 +119,41 @@ export function overlaps(a: string, b: string): boolean {
 
 export function directory(config: Config): string {
   if (!absolutePath.safeParse(config.stateDir).success) throw new TaskError('INVALID_CONFIG', '状态目录必须为绝对路径。');
+  const cleanStateDir = stripExtendedPrefix(path.resolve(config.stateDir));
+  if (process.platform === 'win32' && cleanStateDir.startsWith('\\\\')) {
+    throw new TaskError('STATE_HARDLINK_UNAVAILABLE', '状态目录不支持 Windows 网络路径（UNC）。');
+  }
+  const parentStat = fs.lstatSync(config.stateDir, { throwIfNoEntry: false });
+  if (parentStat && !parentStat.isDirectory()) {
+    throw new TaskError('STATE_DIR_UNAVAILABLE', '状态目录不能是符号链接或非目录。');
+  }
   const dir = path.join(config.stateDir, 'jobs-v1');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!fs.lstatSync(dir).isDirectory()) throw new TaskError('STATE_DIR_UNAVAILABLE', '任务目录不能是链接。');
-  return fs.realpathSync.native(dir);
+  const resolved = stripExtendedPrefix(fs.realpathSync.native(dir));
+  if (process.platform === 'win32' && resolved.startsWith('\\\\')) {
+    throw new TaskError('STATE_HARDLINK_UNAVAILABLE', '状态目录不支持 Windows 网络路径（UNC）。');
+  }
+  return resolved;
+}
+
+const TRANSIENT_FS = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const HARDLINK_ERROR_CODES = new Set(['EXDEV', 'ENOTSUP', 'ENOSYS', 'EMLINK']);
+
+function retryIo<T>(action: () => T): T {
+  for (let attempt = 0; ; attempt++) {
+    try { return action(); }
+    catch (e) {
+      if (attempt >= 4 || !TRANSIENT_FS.has((e as NodeJS.ErrnoException)?.code ?? '')) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
 }
 
 export function read(file: string): unknown {
   const stat = fs.lstatSync(file);
   if (!stat.isFile()) throw new TaskError('TASK_RECORD_INVALID', '记录必须是普通文件。');
-  return JSON.parse(fs.readFileSync(file, 'utf8'));
+  return JSON.parse(retryIo(() => fs.readFileSync(file, 'utf8')));
 }
 
 export const absent = (e: unknown) => (e as NodeJS.ErrnoException)?.code === 'ENOENT';
@@ -142,8 +167,15 @@ export function write(file: string, value: unknown, exclusive = false): boolean 
     finally { fs.closeSync(fd); }
     if (exclusive) {
       try { fs.linkSync(temp, file); }
-      catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false; throw e; }
-    } else fs.renameSync(temp, file);
+      catch (e) {
+        const code = (e as NodeJS.ErrnoException).code ?? '';
+        if (code === 'EEXIST') return false;
+        if (HARDLINK_ERROR_CODES.has(code) || (code !== 'EACCES' && code !== 'ENOENT')) {
+          throw new TaskError('STATE_HARDLINK_UNAVAILABLE', '状态目录不支持原子硬链接：' + path.dirname(file));
+        }
+        throw e;
+      }
+    } else retryIo(() => fs.renameSync(temp, file));
     return true;
   } finally { fs.rmSync(temp, { force: true }); }
 }

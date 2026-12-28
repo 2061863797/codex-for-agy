@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { queryCodex } from '../codex/index.js';
 import { absolutePath, effortName, modelName } from '../config.js';
 import { cancelTask, submitTask, taskStatus } from '../tasks/index.js';
-import type { Config, StatusInput, ToolResult } from '../types.js';
+import type { Config, StatusInput, TaskInput, ToolResult } from '../types.js';
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/);
 // 分别生成两个字段，避免 JSON Schema 输出指向同级属性的 $ref。
@@ -17,7 +17,6 @@ const task = {
   model: modelName.optional().describe('省略时使用已登记会话、服务配置或 Codex 默认模型。'),
   effort: effortName.optional().describe('推理强度。用 codex_status 的 models 视图查看支持的值。'),
   conversation_id: id.optional().describe('续接本服务在同一目录中已结束的会话。省略时新建。'),
-  auto_approve: z.boolean().optional().describe('编码时默认开启 Codex 自动复核，仍受沙箱约束。只读任务禁止升级权限。'),
   async_mode: z.boolean().optional().describe('true 时后台执行，接单后返回 taskId。默认同步等待。'),
   timeout_minutes: minutes().describe('同步等待上限（分钟），默认 45 秒。到期返回 taskId，任务继续。不能与 async_mode=true 同用。'),
   execution_timeout_minutes: minutes().describe('执行期限（分钟），超时请求中断。默认不限制。'),
@@ -121,7 +120,7 @@ export function createServer(config: Config, version: string): McpServer {
     }, (args, extra) => invoke(args, extra.signal));
   }
 
-  async function delegate(mode: 'ask' | 'code', input: z.output<z.ZodObject<typeof task>>, signal: AbortSignal): Promise<ToolResult> {
+  async function delegate(mode: 'ask' | 'code', input: TaskInput, signal: AbortSignal): Promise<ToolResult> {
     if (input.async_mode && input.timeout_minutes !== undefined) {
       return invalid('async_mode=true 时请省略同步等待参数 timeout_minutes');
     }
@@ -132,7 +131,8 @@ export function createServer(config: Config, version: string): McpServer {
     { ...task, read_only: z.literal(true).optional().describe('只允许 true，需要修改请使用 codex_code。') },
     (args, signal) => delegate('ask', args, signal));
   register('codex_code', '在用户授权范围内请本机 Codex 编码和测试。失败或取消保留改动，调用方需检查结果。',
-    task, (args, signal) => delegate('code', args, signal));
+    { ...task, auto_approve: z.boolean().optional().describe('编码时默认开启 Codex 自动复核，仍受沙箱约束。') },
+    (args, signal) => delegate('code', args, signal));
   register('codex_status', '空参数查额度，view=models 查模型，view=tasks 加 workspace_dir 找回任务。'
     + '有 task_id 时默认 full 领取结果，summary 只查进度和状态。等待结果用 wait_for=terminal 和 wait_ms，等待进度用 progress，'
     + '等待版本变化用 revision 加 after_revision。RUNNING 时继续按同一 ID 查。', status, (args, signal) => getStatus(config, args, signal));

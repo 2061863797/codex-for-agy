@@ -136,6 +136,15 @@ export async function execute(config: Config, mode: Mode, input: TaskInput, sign
         + '说明真实执行结果、验证情况和限制，不输出密钥。'
     };
     signal.throwIfAborted();
+    let cachedModels: Obj[] | undefined;
+    if (model) {
+      cachedModels = await models(rpc);
+      const match = cachedModels.find(m => m.model === model || m.id === model);
+      if (!match) throw new CodexError('MODEL_UNAVAILABLE', '当前 Codex 模型列表中没有指定的模型。');
+      if (effort && (!Array.isArray(match.supportedReasoningEfforts) || !match.supportedReasoningEfforts.includes(effort)))
+        throw new CodexError('EFFORT_UNAVAILABLE', '指定模型不支持该推理强度。');
+    }
+    signal.throwIfAborted();
     const result = input.conversation_id
       ? await rpc.call('thread/resume', { ...params, threadId: input.conversation_id, excludeTurns: true })
       : await rpc.call('thread/start', { ...params, ephemeral: false });
@@ -152,10 +161,10 @@ export async function execute(config: Config, mode: Mode, input: TaskInput, sign
         throw new CodexError('TOOLS_NOT_ISOLATED', '无法确认外部 MCP 已禁用，停止委派。');
     }
     if (model || effort) {
-      const list = await models(rpc);
+      const list = cachedModels ?? await models(rpc);
       const match = list.find(m => m.model === result.model || m.id === result.model);
       if (model && !match) throw new CodexError('MODEL_UNAVAILABLE', '当前 Codex 模型列表中没有指定的模型。');
-      if (effort && match && Array.isArray(match.supportedReasoningEfforts) && !match.supportedReasoningEfforts.includes(effort))
+      if (effort && (!match || !Array.isArray(match.supportedReasoningEfforts) || !match.supportedReasoningEfforts.includes(effort)))
         throw new CodexError('EFFORT_UNAVAILABLE', '指定模型不支持该推理强度。');
     }
     signal.throwIfAborted();

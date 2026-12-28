@@ -38,3 +38,21 @@ for (const [input, error] of [
 test('错误消息不会回显令牌', () => {
   assert.doesNotMatch(clean('Bearer do-not-print api_key=private-value'), /do-not-print|private-value/);
 });
+
+test('不支持的模型或推理强度返回明确错误码', async () => {
+  const run = (model?: string, effort?: string) => execute(
+    config, 'ask', { prompt: 'check', workspace_dir: process.cwd(), model, effort },
+    new AbortController().signal, () => {}
+  );
+  const badModel = await run('non-existent-model');
+  assert.equal(badModel.status, 'FAILED');
+  assert.equal(badModel.errorCode, 'MODEL_UNAVAILABLE');
+
+  const badEffortWithModel = await run('test-model', 'xhigh');
+  assert.equal(badEffortWithModel.status, 'FAILED');
+  assert.equal(badEffortWithModel.errorCode, 'EFFORT_UNAVAILABLE');
+
+  const badEffortOnly = await run(undefined, 'xhigh');
+  assert.equal(badEffortOnly.status, 'FAILED');
+  assert.equal(badEffortOnly.errorCode, 'EFFORT_UNAVAILABLE');
+});
