@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { powershellPath, requireSelfIdentity } from './identity.js';
 
@@ -7,6 +9,9 @@ import { powershellPath, requireSelfIdentity } from './identity.js';
 // 它只持有本次 worker 的进程句柄，任何时候都不按一个可被复用的 PID 杀进程。
 const supervisor = String.raw`
 $ErrorActionPreference = 'Stop'
+$PSModuleAutoLoadingPreference = 'None'
+try {
+Import-Module -Name ($PSHOME + '\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -68,13 +73,45 @@ public static class WorkerJob {
     }
 }
 '@
-try {
     [WorkerJob]::Monitor([int]$env:CFA_WORKER_PID, $env:CFA_WORKER_TIME, $env:CFA_FILE, $env:CFA_TOKEN, [long]$env:CFA_DEADLINE)
 } catch {
     [IO.File]::WriteAllText($env:CFA_FILE + '.job-error', $_.Exception.Message)
     throw
 }
 `;
+
+function jobEnv(file: string, token: string, deadline?: number): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  const root = env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows';
+  const system = path.join(root, 'System32');
+  const temp = env.TEMP || env.TMP || tmpdir();
+  const defaults: Record<string, string> = {
+    SystemRoot: root,
+    WINDIR: root,
+    ComSpec: path.join(system, 'cmd.exe'),
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    TEMP: temp,
+    TMP: temp,
+    PSModulePath: path.join(path.dirname(powershellPath), 'Modules')
+  };
+  for (const [name, fallback] of Object.entries(defaults)) {
+    let value = fallback;
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() !== name.toLowerCase()) continue;
+      if (name !== 'PSModulePath' && env[key]?.trim()) value = env[key]!;
+      delete env[key];
+    }
+    env[name] = value;
+  }
+  return {
+    ...env,
+    CFA_WORKER_PID: String(process.pid),
+    CFA_WORKER_TIME: requireSelfIdentity() ?? '',
+    CFA_FILE: file,
+    CFA_TOKEN: token,
+    CFA_DEADLINE: String(deadline ?? 0)
+  };
+}
 
 export async function armJob(file: string, token: string, deadline?: number): Promise<void> {
   if (process.platform !== 'win32') return;
@@ -83,13 +120,12 @@ export async function armJob(file: string, token: string, deadline?: number): Pr
   const watcher = spawn(process.execPath, ['-e',host,powershellPath,'-NoProfile', '-NonInteractive', '-EncodedCommand',
     Buffer.from(supervisor, 'utf16le').toString('base64')], {
     stdio: 'ignore', windowsHide: true, detached: true,
-    env: { ...process.env, CFA_WORKER_PID: String(process.pid), CFA_WORKER_TIME: requireSelfIdentity(),
-      CFA_FILE: file, CFA_TOKEN: token, CFA_DEADLINE: String(deadline ?? 0) }
+    env: jobEnv(file, token, deadline)
   });
   let failure: Error | undefined;
   watcher.once('error', error => { failure = error; });
   watcher.unref();
-  const deadlineAt = Date.now() + 15_000;
+  const deadlineAt = Date.now() + 30_000;
   while (Date.now() < deadlineAt) {
     if (failure) throw failure;
     if (watcher.exitCode !== null) {

@@ -14,7 +14,7 @@ import { directory, MAX_COMPLETED_TASKS, POSIX_SYSTEM_DIRECTORIES, TASK_ARTIFACT
 import type { Config, ToolResult } from '../src/types.js';
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-for-agy-'));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-for-agy-')));
   const cwd = path.join(dir, '目录 with spaces'), stateDir = path.join(dir, 'state');
   fs.mkdirSync(cwd);
   const config: Config = {

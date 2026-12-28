@@ -77,6 +77,18 @@ try {
   }
   const { name, version, type, description, main, bin, engines, license, dependencies } = pkg;
   const runtime = { name, version, type, description, main, bin, engines, license, dependencies };
+  function copyEntry(source, dest) {
+    const stat = fs.lstatSync(source);
+    if (stat.isSymbolicLink()) throw new Error(`拒绝打包链接：${source}`);
+    if (stat.isDirectory()) {
+      fs.mkdirSync(dest, { recursive: true });
+      for (const entry of fs.readdirSync(source)) copyEntry(path.join(source, entry), path.join(dest, entry));
+    } else if (stat.isFile()) {
+      fs.copyFileSync(source, dest);
+    } else {
+      throw new Error(`拒绝打包特殊文件：${source}`);
+    }
+  }
 
   // tar.exe 在部分 Windows 环境会按系统代码页读取参数，使用原生 cwd 和 ASCII 相对路径。
   for (const folder of names) {
@@ -87,14 +99,9 @@ try {
     for (const file of required) fs.accessSync(path.join(dir, file));
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(runtime, null, 2) + '\n');
     fs.copyFileSync(path.join(dir, 'README.md'), path.join(dir, 'USAGE.md'));
+    fs.rmSync(path.join(dir, 'README.md'), { force: true });
     for (const item of ['plugin.json', 'mcp_config.json', 'install.ps1', 'assets', 'skills', 'rules', 'README.md']) {
-      fs.cpSync(path.join(root, 'plugin', item), path.join(dir, item), {
-        recursive: true,
-        filter(source) {
-          if (fs.lstatSync(source).isSymbolicLink()) throw new Error(`拒绝打包链接：${source}`);
-          return true;
-        },
-      });
+      copyEntry(path.join(root, 'plugin', item), path.join(dir, item));
     }
     run(tar, ['-acf', folder + '.zip', folder], stage);
   }
