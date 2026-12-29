@@ -51,7 +51,7 @@ test('打包遇到同名用户目录时保留原文件', windows, t => {
   assert.equal(readJson(file).name, 'other-project');
 });
 
-test('原生插件 ZIP 脱离仓库启动，列出四个工具并通过模拟 Codex 执行只读任务', windows, async t => {
+test('原生插件 ZIP 脱离仓库启动，列出四个工具并通过模拟 Codex 执行只读、编码和状态查询', windows, async t => {
   const output = temporaryOutput(t);
   if ([pkg.main, 'dist/tasks/worker.js'].some(file => !fs.existsSync(path.join(root, file)))) {
     execFileSync(process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.json'],
@@ -93,7 +93,8 @@ test('原生插件 ZIP 脱离仓库启动，列出四个工具并通过模拟 Co
     env: {
       CODEX_FOR_AGY_CONFIG: path.join(plugin, 'config.example.json'),
       CODEX_FOR_AGY_STATE_DIR: path.join(output, 'state'),
-      CODEX_FOR_AGY_CODEX_PATH: mock
+      CODEX_FOR_AGY_CODEX_PATH: mock,
+      MOCK_CODEX_SCENARIO: 'empty-writable-roots'
     }
   });
   try {
@@ -105,6 +106,19 @@ test('原生插件 ZIP 脱离仓库启动，列出四个工具并通过模拟 Co
     }));
     assert.equal(reply.structuredContent?.status, 'SUCCESS', JSON.stringify(reply));
     assert.match(String(reply.structuredContent?.response), /mock response readOnly\/never/);
+    const code = CallToolResultSchema.parse(await client.callTool({
+      name: 'codex_code', arguments: { workspace_dir, prompt: '[tools][write]' }
+    })).structuredContent;
+    assert.equal(code?.schemaVersion, 3);
+    assert.equal(code?.status, 'SUCCESS', JSON.stringify(code));
+    assert.equal(code.executionStarted, true);
+    assert.equal(code.managedProcess, 'EXITED');
+    assert.equal(fs.readFileSync(path.join(workspace_dir, 'mock-change.txt'), 'utf8'), 'changed');
+    assert.doesNotMatch(JSON.stringify(code), /fixture-secret/);
+    const status = CallToolResultSchema.parse(await client.callTool({
+      name: 'codex_status', arguments: { task_id: code.taskId }
+    })).structuredContent;
+    assert.deepEqual(status, { schemaVersion: 3, kind: 'task', data: code });
   } finally {
     await client.close();
   }
