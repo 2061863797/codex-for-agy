@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { queryCodex } from './codex/index.js';
@@ -86,14 +86,26 @@ function probeStateDir(stateDir: string, platform: NodeJS.Platform): Record<stri
   }
 }
 
+function probeLanguageMode(env: NodeJS.ProcessEnv): string {
+  return childProcess.execFileSync(powershellPath, ['-NoProfile', '-NonInteractive', '-Command',
+    "$PSModuleAutoLoadingPreference='None';$ExecutionContext.SessionState.LanguageMode"],
+    { encoding: 'utf8', timeout: 10_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env: windowsBaseEnv(env) });
+}
+
 function checkPowerShell(platform: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env, languageMode?: () => string): Record<string, unknown> {
   if (platform !== 'win32') {
     return { ok: true, skipped: true, reason: '仅 Windows 的 Job 监护需要 PowerShell FullLanguage' };
   }
   try {
-    const mode = (languageMode ?? (() => execFileSync(powershellPath, ['-NoProfile', '-NonInteractive', '-Command',
-      "$PSModuleAutoLoadingPreference='None';$ExecutionContext.SessionState.LanguageMode"],
-      { encoding: 'utf8', timeout: 10_000, windowsHide: true, env: windowsBaseEnv(env) })))().trim();
+    const readMode = languageMode ?? (() => {
+      try { return probeLanguageMode(env); }
+      catch (error) {
+        // Windows PowerShell 5.1 首次冷启动可能超时，重试一次以利用已预热的程序集缓存。
+        if ((error as NodeJS.ErrnoException)?.code !== 'ETIMEDOUT') throw error;
+        return probeLanguageMode(env);
+      }
+    });
+    const mode = readMode().trim();
     if (mode === 'FullLanguage') {
       return { ok: true, path: powershellPath, languageMode: mode };
     }

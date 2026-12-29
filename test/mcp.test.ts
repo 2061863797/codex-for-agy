@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -80,7 +80,7 @@ test('CLI 版本、帮助、自检不启动模型，递归启动时拒绝', t =>
   function run(args: string[], child = '', scenario = '') {
     return spawnSync(process.execPath, [...cli, ...args], {
       env: { ...process.env, ...env, CODEX_FOR_AGY_CHILD: child, MOCK_CODEX_SCENARIO: scenario },
-      timeout: 20000, encoding: 'utf8', windowsHide: true
+      timeout: 30000, encoding: 'utf8', windowsHide: true
     });
   }
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -388,6 +388,21 @@ test('runDoctor 分别诊断 UNC 硬链接不可用与 PowerShell 受限语言�
   assert.equal(constrained.status, 'FAILED');
   assert.equal(constrained.errorCode, 'POWERSHELL_CONSTRAINED');
   assert.equal((constrained.data as Record<string, Record<string, unknown>>).powershell.ok, false);
+
+  let calls = 0;
+  let seenOptions: childProcess.ExecFileSyncOptions | undefined;
+  t.mock.method(childProcess, 'execFileSync', (_file: string, _args: string[], options?: childProcess.ExecFileSyncOptions) => {
+    seenOptions = options;
+    if (++calls === 1) throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' });
+    return 'FullLanguage\r\n';
+  });
+  const retried = await runDoctor(
+    { stateDir: env.CODEX_FOR_AGY_STATE_DIR, defaultAutoApprove: true },
+    { env, platform: 'win32', query: okQuery }
+  );
+  assert.equal(retried.status, 'SUCCESS', JSON.stringify(retried));
+  assert.equal(calls, 2);
+  assert.deepEqual(seenOptions?.stdio, ['ignore', 'pipe', 'ignore']);
 });
 
 test('续接在 turn/start 被拒后不生成续接示例', async t => {
