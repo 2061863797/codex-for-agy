@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { errorTask, normalizeQuota, normalizeTaskResult, StatusEnvelopeSchema, summarizeTask, TaskResultSchema } from '../src/protocol/result.js';
+import { clean, MAX_ERROR_CHARS } from '../src/shared/sanitize.js';
 
 test('v1 任务记录可映射到 schemaVersion 3，旧 FAILED 状态和进度字段不丢失', () => {
   const result = normalizeTaskResult({
@@ -111,13 +112,6 @@ test('v3 预检失败、未确认退出和超时的状态与续接提示一致',
   });
   assert.equal(legacyPreflight.executionStarted, false);
   assert.equal(legacyPreflight.resumeExample, null);
-  for (const code of ['SESSION_MISMATCH', 'SANDBOX_MISMATCH', 'APPROVAL_MISMATCH', 'TOOLS_NOT_ISOLATED']) {
-    const result = normalizeTaskResult({ status: 'FAILED', errorCode: code, armed: true, conversationId: 'old',
-      workspaceDir: 'D:\\Projects\\demo' });
-    assert.equal(result.executionStarted, false, code);
-    assert.equal(result.managedProcess, 'NOT_STARTED');
-    assert.equal(result.resumeExample, null);
-  }
   const preparing = normalizeTaskResult({ status: 'RUNNING', phase: 'STARTING', armed: true, conversationId: 'old' });
   assert.equal(preparing.executionStarted, false);
   assert.equal(preparing.managedProcess, 'NOT_STARTED');
@@ -135,6 +129,66 @@ test('v3 预检失败、未确认退出和超时的状态与续接提示一致',
   }
 });
 
+test('v3 旧会话标识不能把输入或准备阶段的失败判为已执行或可续接', () => {
+  const stages = {
+    INPUT: ['CONVERSATION_RECORD_INVALID', 'CONVERSATION_WORKSPACE_MISMATCH'],
+    PREPARING: ['STATE_UNAVAILABLE', 'SESSION_MISMATCH', 'WORKSPACE_MISMATCH', 'MODEL_MISMATCH',
+      'EFFORT_MISMATCH', 'APPROVAL_MISMATCH', 'SANDBOX_MISMATCH', 'TOOLS_NOT_ISOLATED',
+      'READONLY_GUARD_UNAVAILABLE', 'WORKSPACE_BUSY', 'WORKSPACE_CHANGED']
+  };
+  for (const [stage, codes] of Object.entries(stages)) {
+    for (const errorCode of codes) {
+      const task = { status: 'FAILED', errorCode, armed: true, conversationId: 'old', workspaceDir: 'D:\\Projects\\demo' };
+      const result = normalizeTaskResult(task);
+      assert.equal(result.failureStage, stage, errorCode);
+      assert.equal(result.executionStarted, false, errorCode);
+      assert.equal(result.managedProcess, 'NOT_STARTED', errorCode);
+      assert.equal(result.resumeExample, null, errorCode);
+      assert.doesNotMatch(String(result.nextAction), /续接/, errorCode);
+      assert.equal(normalizeTaskResult({ ...task, executionStarted: true }).resumeExample, null, errorCode);
+      const legacy = normalizeTaskResult({ ...task, failureStage: 'CODEX' });
+      assert.equal(legacy.failureStage, 'CLI', errorCode);
+      assert.deepEqual(legacy, normalizeTaskResult({ ...task, failureStage: 'CLI' }), errorCode);
+    }
+  }
+});
+
+test('v3 区分准备、占用协调、查询、结果和中断错误', () => {
+  const task = { status: 'FAILED', workspaceDir: 'D:\\demo', conversationId: 'old' };
+  for (const errorCode of ['INVALID_CURSOR', 'INVALID_CONFIG', 'WORKER_BINDING_INVALID']) {
+    const result = normalizeTaskResult({ ...task, errorCode });
+    assert.equal(result.failureStage, 'PREPARING', errorCode);
+    assert.equal(result.executionStarted, false, errorCode);
+    assert.equal(result.resumeExample, null, errorCode);
+  }
+  for (const [errorCode, stage] of Object.entries({ LEASE_COORDINATION_BUSY: 'PREPARING',
+    WORKSPACE_RECORD_INVALID: 'QUERY', TASK_RECORD_INVALID: 'QUERY', CONVERSATION_MISMATCH: 'RESULT',
+    WORKER_INTERRUPTED: 'RESULT' })) {
+    const result = normalizeTaskResult({ ...task, errorCode });
+    assert.equal(result.failureStage, stage, errorCode);
+    assert.equal(result.executionStarted, true, errorCode);
+    if (errorCode === 'CONVERSATION_MISMATCH') assert.equal(result.resumeExample, null);
+  }
+  const interrupted = normalizeTaskResult({ ...task, errorCode: 'INTERRUPT_UNCONFIRMED', failureStage: 'CODEX' });
+  assert.equal(interrupted.failureStage, 'STOPPING');
+  assert.equal(interrupted.nextAction, '中断尚未确认，请按原 taskId 继续查询直到进程退出。');
+});
+
+test('v3 保留显式阶段、停止优先级和按错误码给出的处理建议', () => {
+  const task = { status: 'FAILED', workspaceDir: 'D:\\demo', conversationId: 'old', executionStarted: true };
+  const blocked = normalizeTaskResult({ ...task, errorCode: 'PERMISSION_BLOCKED' });
+  assert.equal(blocked.failureStage, 'CLI');
+  assert.equal(blocked.executionStarted, true);
+  assert.equal(blocked.resumeExample, null);
+  assert.match(String(blocked.nextAction), /审批策略/);
+  assert.match(String(errorTask('WORKSPACE_BUSY', '占用').nextAction), /取消占用/);
+  assert.match(String(errorTask('TOOLS_NOT_ISOLATED', '隔离').nextAction), /实际沙箱/);
+  assert.equal(errorTask('TASK_INVALID', '无效').failureStage, 'QUERY');
+  assert.equal(normalizeTaskResult({ ...task, errorCode: 'STATE_UNAVAILABLE', failureStage: 'QUERY' }).failureStage, 'QUERY');
+  assert.equal(normalizeTaskResult({ ...task, errorCode: 'TIMEOUT', failureStage: 'CLI' }).failureStage, 'STOPPING');
+  assert.match(String(normalizeTaskResult({ ...task, errorCode: 'TURN_FAILED' }).resumeExample), /codex_code/);
+});
+
 test('v3 在字段各自的长度上限内保留末尾进度并脱敏', () => {
   const text = 'x'.repeat(9000) + ' Authorization: Bearer private-test\nEND';
   const result = normalizeTaskResult({ status: 'RUNNING', partialResponse: text, stderrTail: text });
@@ -143,6 +197,41 @@ test('v3 在字段各自的长度上限内保留末尾进度并脱敏', () => {
   assert.equal(result.stderrTail.length, 8192);
   assert.match(result.latestText, /已隐藏\]\nEND$/);
   assert.doesNotMatch(JSON.stringify(result), /private-test/);
+});
+
+test('完整结果和摘要遮住含空格、转义或未闭合引号的凭据并保留认证方案', () => {
+  const text = [
+    'Authorization: Bearer "dummy one"', '{"authorization":"Basic dummy two","password":"dummy three"}',
+    "api_key='dummy four' access-token=\"dummy five\"", "Bearer 'dummy six'",
+    'refresh_token="dummy \\"seven\\" end"', "password='dummy eight", 'Authorization: "Bearer dummy nine',
+    'visible'
+  ].join('\n');
+  const safe = clean(text);
+  assert.equal(clean(safe), safe);
+  assert.match(safe, /Bearer "\[已隐藏\]"/);
+  assert.match(safe, /"Basic \[已隐藏\]"/);
+  assert.match(safe, /"Bearer \[已隐藏\]/);
+  assert.match(safe, /\nvisible$/);
+  const result = normalizeTaskResult({ status: 'FAILED', error: text, identityDiagnostic: text,
+    stderrTail: text, partialResponse: text });
+  for (const value of [result, summarizeTask(result)]) {
+    assert.equal(value.errorMessage, safe);
+    assert.equal(value.identityDiagnostic, safe);
+    assert.doesNotMatch(JSON.stringify(value), /dummy|one|two|three|four|five|six|seven|eight|nine/);
+  }
+});
+
+test('裸认证值后仍有文字或长度上限截在认证方案内时，重复清洗保持幂等', () => {
+  for (const value of ['Authorization: dummy visible', 'Authorization: [已隐藏] "dummy words"',
+    'Authorization: "Bearer dummy words"', 'Authorization: Basic "dummy words"']) {
+    assert.doesNotMatch(clean(value), /dummy|words/);
+    assert.equal(clean(clean(value)), clean(value));
+    for (let length = 1; length <= value.length; length++) {
+      const safe = clean('x'.repeat(MAX_ERROR_CHARS - length) + value);
+      assert.ok(safe.length <= MAX_ERROR_CHARS);
+      assert.ok(clean(safe) === safe, '截断位置 ' + length);
+    }
+  }
 });
 
 test('额度结果使用统一 groups 和 remaining_fraction 结构', () => {

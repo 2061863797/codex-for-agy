@@ -5,11 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import childProcess, { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import timers, { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { cancelTask, pruneTasks, submitTask, taskStatus } from '../src/tasks/index.js';
-import { captureCreatedAt, pidExists, requireSelfIdentity } from '../src/tasks/identity.js';
-import { stopped } from '../src/tasks/job.js';
+import { cancelTask, pruneTasks, submitTask, taskStatus, waitTask } from '../src/tasks/index.js';
+import { captureCreatedAt, identityState, identityStateAsync, pidExists, powershellPath, requireSelfIdentity } from '../src/tasks/identity.js';
+import { armJob, stopped } from '../src/tasks/job.js';
+import { normalizeTaskResult } from '../src/protocol/result.js';
+import { DEBUG_LOG_SOFT_LIMIT } from '../src/shared/sanitize.js';
 import { coordinate, directory, MAX_COMPLETED_TASKS, POSIX_SYSTEM_DIRECTORIES, TASK_ARTIFACTS, validateWorkspaceSafety, write, writeTaskMarker } from '../src/tasks/store.js';
 import type { Config, ToolResult } from '../src/types.js';
 
@@ -181,6 +184,49 @@ test('Windows worker 未正常收尾时，独立监护清理仍在运行的子�
     assert.ok(!stopped(file, randomUUID()));
   });
 
+test('Job 仅在清空后有界重试发布退出凭据，每次写入和移动前核对已有 token', () => {
+  const source = fs.readFileSync(new URL('../src/tasks/job.ts', import.meta.url), 'utf8');
+  assert.ok(source.includes('DateTime.UtcNow.AddSeconds(15)'));
+  assert.ok(source.includes('i<400') && source.includes('Thread.Sleep(25)'));
+  const start = source.indexOf('if (BitConverter.ToUInt32(info, 40) == 0)');
+  assert.ok(start > 0);
+  const publish = source.slice(start, source.indexOf('TerminateJobObject(job, 1)', start));
+  const observed = publish.indexOf('var observed = DateTime.UtcNow;');
+  const loop = publish.indexOf('for (var attempt = 0; attempt < 5; ++attempt)');
+  const verify = publish.indexOf('File.Exists(file + ".stopped") && File.ReadAllText(file + ".stopped") == token) return;');
+  const reuse = publish.indexOf('!File.Exists(file + ".stopping") || File.ReadAllText(file + ".stopping") != token');
+  const write = publish.indexOf('File.WriteAllText(file + ".stopping", token);');
+  const stamp = publish.indexOf('File.SetLastWriteTimeUtc(file + ".stopping", observed);');
+  const move = publish.indexOf('File.Move(file + ".stopping", file + ".stopped");');
+  assert.ok(observed >= 0 && observed < loop && loop < verify && verify < reuse && reuse < write && write < stamp && stamp < move);
+  assert.match(publish.slice(move), /catch.*attempt == 4.*throw;.*Thread\.Sleep\(/s);
+  assert.ok(source.includes("'.job-error', $_.Exception.Message"));
+});
+
+test('Job 重试移动同 token 的 .stopping 时沿用期限前的首次观测时间', { skip: process.platform !== 'win32' }, async t => {
+  const { config, cwd } = fixture(t);
+  const observed = Math.floor(Date.now() / 1000) * 1000 - 60_000;
+  const { file, token, taskId } = writeEntry(directory(config), cwd, { armed: true, status: 'RUNNING',
+    phase: 'RUNNING', startedAt: observed - 5000, deadline: observed + 1000, finishedAt: undefined });
+  fs.writeFileSync(file + '.stopping', token);
+  fs.utimesSync(file + '.stopping', observed / 1000, observed / 1000);
+  // 执行监护器的原始发布代码，模拟上次移动失败，重试时已经超期。
+  const source = fs.readFileSync(new URL('../src/tasks/job.ts', import.meta.url), 'utf8');
+  const block = source.match(/if \(BitConverter\.ToUInt32\(info, 40\) == 0\) \{([\s\S]*?)\n\s*\}\s*if \(i == 0\)/)![1];
+  const command = [
+    "$ErrorActionPreference='Stop'", "$ProgressPreference='SilentlyContinue'", "Add-Type -TypeDefinition @'",
+    'using System; using System.IO; using System.Threading;',
+    'public static class Receipt { public static void Publish(string file, string token) {', block, '} }',
+    "'@", '[Receipt]::Publish($env:CFA_FILE, $env:CFA_TOKEN)'
+  ].join('\n');
+  execFileSync(powershellPath, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')],
+    { env: { ...process.env, CFA_FILE: file, CFA_TOKEN: token }, windowsHide: true, timeout: 15_000 });
+  assert.equal(fs.statSync(file + '.stopped').mtimeMs, observed);
+  const result = await taskStatus(config, { task_id: taskId });
+  assert.equal(result.errorCode, 'WORKER_INTERRUPTED');
+  assert.equal(result.finishedAt, observed);
+});
+
 test('保留错误的任务记录并阻止重叠提交，不影响其他工作区', async t => {
   const { config, dir, cwd } = fixture(t);
   const taskId = 'task_' + randomUUID(), file = path.join(directory(config), taskId);
@@ -319,6 +365,194 @@ function writeEntry(dir: string, cwd: string, overrides: Record<string, unknown>
     status: 'SUCCESS', ...overrides
   }));
   return { taskId, file, token };
+}
+
+test('状态目录不可用时区分提交前与按原 ID 查询、等待、取消', async t => {
+  const { config, cwd } = fixture(t);
+  const task_id = 'task_' + randomUUID();
+  const mkdir = fs.mkdirSync;
+  t.mock.method(fs, 'mkdirSync', (...args: Parameters<typeof mkdir>) => {
+    if (args[0] === path.join(config.stateDir, 'jobs-v1')) throw new Error('unavailable');
+    return mkdir(...args);
+  });
+  const submission = normalizeTaskResult(await submitTask(config, 'ask', { workspace_dir: cwd, prompt: 'test' }));
+  assert.equal(submission.errorCode, 'STATE_UNAVAILABLE');
+  assert.equal(submission.failureStage, 'PREPARING');
+  assert.equal(submission.managedProcess, 'NOT_STARTED');
+  for (const result of [await taskStatus(config, { task_id }), await waitTask(config, { task_id }),
+    await cancelTask(config, task_id)]) {
+    const task = normalizeTaskResult(result);
+    assert.equal(task.taskId, task_id);
+    assert.equal(task.errorCode, 'STATE_UNAVAILABLE');
+    assert.equal(task.failureStage, 'QUERY');
+    assert.equal(task.managedProcess, 'UNKNOWN');
+    assert.match(String(task.nextAction), /原 ID 复查/);
+    assert.doesNotMatch(String(task.nextAction), /续接/);
+  }
+});
+
+test('提交已取得 taskId 后回包失败按 QUERY 返回，原任务仍能按 ID 找回', async t => {
+  const { config, cwd } = fixture(t);
+  const result = await submitTask(config, 'ask', { workspace_dir: cwd, prompt: 'test', async_mode: true },
+    undefined, () => { throw new Error('reply unavailable'); });
+  assert.equal(result.errorCode, 'STATE_UNAVAILABLE');
+  assert.equal(result.failureStage, 'QUERY');
+  assert.equal(result.managedProcess, 'UNKNOWN');
+  assert.equal(typeof result.taskId, 'string');
+  assert.equal((await waitTask(config, { task_id: String(result.taskId), timeout_minutes: 0.5 })).status, 'SUCCESS');
+});
+
+test('等待空闲时最多退避 2000ms，收到新 revision 后下一次回到 100ms', async t => {
+  const { config, cwd } = fixture(t);
+  const { file, taskId } = writeEntry(directory(config), cwd, { pid: process.pid, status: 'RUNNING',
+    phase: 'RUNNING', finishedAt: undefined });
+  const record = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
+  const delays: number[] = [];
+  const timer = t.mock.method(timers, 'setTimeout', async (ms: number) => {
+    delays.push(ms);
+    if (delays.length === 45) fs.writeFileSync(file + '.json', JSON.stringify({ ...record, revision: 3 }));
+    if (delays.length === 46) fs.writeFileSync(file + '.json', JSON.stringify({ ...record, revision: 4,
+      status: 'SUCCESS', phase: 'SUCCESS', finishedAt: Date.now() }));
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await waitTask(config, { task_id: taskId })).status, 'SUCCESS');
+    assert.equal(Math.max(...delays), 2000);
+    assert.deepEqual(delays.slice(-3), [2000, 2000, 100]);
+  } finally {
+    timer.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('未确认退出时只读取普通 .job-error 的前 4096 字节，脱敏诊断仅在快照中保留', async t => {
+  const { config, cwd, tasks } = fixture(t);
+  const { file, taskId } = writeEntry(directory(config), cwd, { armed: true });
+  const original = fs.readFileSync(file + '.json', 'utf8');
+  const diagnostic = file + '.job-error';
+  const status = () => taskStatus(config, { task_id: taskId });
+  t.mock.method(process, 'kill', () => true);
+  fs.writeFileSync(diagnostic, 'Job failed password=private-value ' + 'x'.repeat(8192));
+  const open = fs.openSync, read = fs.readSync;
+  let diagnosticFd: number | undefined, attempts = 0;
+  const lengths: number[] = [];
+  t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
+    if (args[0] === diagnostic) attempts++;
+    const fd = open(...args);
+    if (args[0] === diagnostic) diagnosticFd = fd;
+    return fd;
+  });
+  t.mock.method(fs, 'readSync', (fd: number, buffer: Buffer, offset: number, length: number, position: number) => {
+    if (fd === diagnosticFd) lengths.push(length);
+    return read(fd, buffer, offset, length, position);
+  });
+  const pending = await status();
+  assert.equal(pending.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+  assert.equal(pending.identityDiagnostic, ('Job failed password=[已隐藏] ' + 'x'.repeat(512)).slice(0, 512));
+  assert.deepEqual(lengths, [4096]);
+  diagnosticFd = undefined;
+  assert.equal((await tasks())[0].errorCode, pending.errorCode);
+  assert.deepEqual(lengths, [4096, 4096]);
+  const link = path.join(cwd, 'linked');
+  fs.linkSync(diagnostic, link);
+  assert.equal((await status()).identityDiagnostic, undefined);
+  assert.equal(attempts, 2);
+  fs.unlinkSync(diagnostic);
+  fs.symlinkSync(cwd, diagnostic, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(fs.lstatSync(diagnostic).isSymbolicLink(), true);
+  diagnosticFd = undefined;
+  const linked = await status();
+  assert.equal(linked.errorCode, pending.errorCode);
+  assert.equal(linked.identityDiagnostic, undefined);
+  assert.equal(attempts, 2);
+  assert.equal(fs.readFileSync(file + '.json', 'utf8'), original);
+  assert.equal(fs.existsSync(file + '.collected'), false);
+});
+
+test('armJob 初始化失败使用限长脱敏诊断，硬链接只回退退出码', { skip: process.platform !== 'win32' }, async t => {
+  const { cwd } = fixture(t);
+  const file = path.join(cwd, 'job');
+  const target = file + '.job-error';
+  fs.writeFileSync(target, 'Job password="dummy spaced value" ' + 'x'.repeat(8192));
+  const spawn = t.mock.method(childProcess, 'spawn', () => ({ exitCode: 7, once() {}, unref() {} }));
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(armJob(file, randomUUID()), (e: Error) => {
+      assert.equal(e.message, 'Windows Job 初始化失败 ' + ('Job password="[已隐藏]" ' + 'x'.repeat(512)).slice(0, 512));
+      return true;
+    });
+    fs.linkSync(target, file + '.link');
+    await assert.rejects(armJob(file, randomUUID()), /Windows Job 初始化失败 7$/);
+  } finally {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+for (const [failures, kind] of [[0, '链接'], [1, '目录'], [5, '链接'], [0, '硬链接'], [0, '替换'], [0, '超限']] as const) {
+  test('worker 遇日志' + kind + '不追加，删除 .launch 遇 EPERM 次数 ' + failures, t => {
+    const { config, cwd } = fixture(t);
+    const { file, token } = writeEntry(directory(config), cwd, { status: 'RUNNING', revision: 1,
+      phase: 'PREPARING', finishedAt: undefined });
+    fs.writeFileSync(file + '.launch', JSON.stringify({ token, mode: 'ask', config, input: { workspace_dir: cwd, debug_log: true } }));
+    // 提前写入有效取消，删除启动参数成功后仅走本地收尾，不启动模型。
+    fs.writeFileSync(file + '.cancel', JSON.stringify({ token, time: Date.now() }));
+    if (kind === '硬链接') {
+      fs.writeFileSync(file + '.original', 'original');
+      fs.linkSync(file + '.original', file + '.log');
+    } else if (kind === '替换') fs.writeFileSync(file + '.log', 'original');
+    else if (kind === '超限') {
+      fs.writeFileSync(file + '.log', '');
+      fs.truncateSync(file + '.log', DEBUG_LOG_SOFT_LIMIT + 1);
+    }
+    else if (failures === 1) fs.mkdirSync(file + '.log');
+    else fs.symlinkSync(cwd, file + '.log', process.platform === 'win32' ? 'junction' : 'dir');
+    const proc = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import { requireSelfIdentity } from './src/tasks/identity.ts';
+      const file = process.argv[1], failures = Number(process.argv[2]);
+      const task = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
+      fs.writeFileSync(file + '.json', JSON.stringify({ ...task, pid: process.pid, createdAt: requireSelfIdentity() }));
+      process.env.CFA_LAUNCH_TOKEN = task.token;
+      process.argv[2] = file;
+      const { unlinkSync, appendFileSync, lstatSync } = fs;
+      if (process.argv[3] === '替换') {
+        fs.lstatSync = (target, ...args) => {
+          const stat = lstatSync(target, ...args);
+          if (target === file + '.log') {
+            fs.lstatSync = lstatSync;
+            fs.renameSync(target, file + '.original');
+            fs.writeFileSync(target, 'replacement');
+          }
+          return stat;
+        };
+      }
+      let attempts = 0, appends = 0;
+      fs.unlinkSync = target => {
+        if (target === file + '.launch' && ++attempts <= failures)
+          throw Object.assign(new Error('busy'), { code: 'EPERM' });
+        return unlinkSync(target);
+      };
+      fs.appendFileSync = (target, ...args) => {
+        if (target === file + '.log') appends++;
+        return appendFileSync(target, ...args);
+      };
+      process.on('exit', () => fs.writeSync(1, JSON.stringify({ attempts, appends })));
+      await import('./src/tasks/worker.ts');
+    `, file, String(failures), kind], { windowsHide: true, timeout: 20_000, encoding: 'utf8' });
+    assert.equal(proc.status, 0, proc.stderr);
+    const task = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
+    assert.equal(task.status, failures === 5 ? 'FAILED' : 'CANCELLED');
+    assert.equal(task.errorCode, failures === 5 ? 'WORKER_FAILED' : 'CANCELLED');
+    if (kind === '硬链接' || kind === '替换') assert.equal(fs.readFileSync(file + '.original', 'utf8'), 'original');
+    if (kind === '替换') assert.equal(fs.readFileSync(file + '.log', 'utf8'), 'replacement');
+    if (kind === '超限') {
+      assert.equal(task.debugLogPath, file + '.log');
+      assert.equal(fs.statSync(file + '.log').size, DEBUG_LOG_SOFT_LIMIT + 1);
+    } else assert.equal(task.debugLogPath, undefined);
+    assert.equal(fs.existsSync(file + '.launch'), failures === 5);
+    assert.deepEqual(JSON.parse(proc.stdout), { attempts: Math.min(failures + 1, 5), appends: 0 });
+  });
 }
 
 test('诊断日志仅统计普通文件大小，lstat 显示非普通文件时返回零字节', async t => {
@@ -874,6 +1108,302 @@ test('probeCreatedAt() 的 PowerShell 命令禁用模块自动加载', { skip: p
   });
   assert.equal(captureCreatedAt(process.ppid), '123');
   assert.ok(command.startsWith("$ErrorActionPreference='Stop';$PSModuleAutoLoadingPreference='None';"));
+});
+
+let testPid = 9_000_000;
+function identityProbes(t: TestContext) {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  const pid = ++testPid;
+  const state = { now: 10_000, alive: true, output: '101' };
+  const clock = t.mock.method(Date, 'now', () => state.now);
+  t.mock.method(process, 'kill', (target: number) => {
+    if (target !== pid || !state.alive) throw Object.assign(new Error('exited'), { code: 'ESRCH' });
+    return true;
+  });
+  const sync = t.mock.method(childProcess, 'execFileSync', () => state.output);
+  const pending: ((error: Error | null, stdout: string) => void)[] = [];
+  const asyncProbe = t.mock.method(childProcess, 'execFile', (_file: string, _args: string[], _options: unknown,
+    done: (error: Error | null, stdout: string) => void) => { pending.push(done); });
+  return { pid, state, sync, asyncProbe, pending, clock };
+}
+
+function runningProbe(t: TestContext, overrides: Record<string, unknown> = {}) {
+  const fixtureData = fixture(t);
+  const dir = directory(fixtureData.config);
+  const probes = identityProbes(t);
+  const record = writeEntry(dir, fixtureData.cwd, { pid: probes.pid, createdAt: '101', status: 'RUNNING',
+    phase: 'RUNNING', finishedAt: undefined, managedProcess: 'ALIVE', ...overrides });
+  const update = (values: Record<string, unknown>) => {
+    const json = record.file + '.json';
+    fs.writeFileSync(json, JSON.stringify({ ...JSON.parse(fs.readFileSync(json, 'utf8')), revision: 3, ...values }));
+  };
+  return { ...fixtureData, ...probes, ...record, update };
+}
+
+test('旧实例探针在途时复用 PID 的新 worker 仍存活，不恢复或领取', async t => {
+  const { pid, pending, taskId, config, file } = runningProbe(t, { createdAt: '202' });
+  const old = identityStateAsync(pid, '101');
+  const current = taskStatus(config, { task_id: taskId });
+  pending.shift()!(null, '101');
+  assert.equal(pending.length, 1);
+  pending.shift()!(null, '202');
+  assert.equal(await old, 'UNKNOWN');
+  const result = await current;
+  assert.equal(result.status, 'RUNNING');
+  assert.equal(result.managedProcess, 'ALIVE');
+  assert.equal(result.errorCode, undefined);
+  for (const suffix of ['.recovered', '.collected']) assert.equal(fs.existsSync(file + suffix), false, suffix);
+});
+
+for (const output of ['101', 'invalid']) {
+  test('身份探测期间的任务进展对所有等待者可见，探测结果 ' + output, async t => {
+    const { pending, taskId, config, update, asyncProbe } = runningProbe(t);
+    const first = taskStatus(config, { task_id: taskId });
+    const shared = taskStatus(config, { task_id: taskId });
+    update(output === '101' ? { phase: 'CODING' } : { phase: 'SUCCESS', status: 'SUCCESS', finishedAt: 5000 });
+    pending.shift()!(null, output);
+    for (const task of await Promise.all([first, shared])) {
+      assert.equal(task.revision, 3);
+      assert.equal(task.phase, output === '101' ? 'CODING' : 'SUCCESS');
+    }
+    assert.equal(asyncProbe.mock.callCount(), 1);
+  });
+}
+
+test('目录列举的同步探测也重读已完成的任务', async t => {
+  const { tasks, update, sync } = runningProbe(t);
+  sync.mock.mockImplementationOnce(() => {
+    update({ phase: 'SUCCESS', status: 'SUCCESS', finishedAt: 5000 });
+    return '101';
+  });
+  const [task] = await tasks();
+  assert.equal(task.status, 'SUCCESS');
+  assert.equal(task.revision, 3);
+});
+
+test('探测退出期间刚发布的匹配 .stopped 立即生效', async t => {
+  const { pending, config, taskId, file, token } = runningProbe(t, { armed: true });
+  const checking = taskStatus(config, { task_id: taskId, view: 'summary' });
+  fs.writeFileSync(file + '.stopped', token);
+  pending.shift()!(null, '202');
+  const result = await checking;
+  assert.equal(result.errorCode, 'WORKER_INTERRUPTED');
+  assert.equal(result.managedProcess, 'EXITED');
+  assert.equal(fs.existsSync(file + '.recovered'), true);
+});
+
+test('取消请求在发布前撤销，不写 .cancel 或 .collected', async t => {
+  const { config, taskId, file, pending, asyncProbe } = runningProbe(t);
+  const request = new AbortController();
+  const cancelling = cancelTask(config, taskId, request.signal);
+  request.abort();
+  for (const result of [await cancelling, await cancelTask(config, taskId, request.signal)]) {
+    assert.equal(result.status, 'RUNNING');
+    assert.equal(result.managedProcess, 'UNKNOWN');
+  }
+  assert.equal(asyncProbe.mock.callCount(), 1);
+  pending.shift()!(null, '101');
+  for (const suffix of ['.cancel', '.collected', '.recovered']) assert.equal(fs.existsSync(file + suffix), false, suffix);
+});
+
+test('取消请求在发布后撤销，保留匹配的 .cancel 且不领取', async t => {
+  const { config, taskId, file, token, pending } = runningProbe(t);
+  const request = new AbortController();
+  const cancelling = cancelTask(config, taskId, request.signal, () => {
+    assert.equal(JSON.parse(fs.readFileSync(file + '.cancel', 'utf8')).token, token);
+    request.abort();
+  });
+  pending.shift()!(null, '101');
+  assert.equal((await cancelling).status, 'RUNNING');
+  assert.equal(request.signal.aborted, true);
+  assert.equal(JSON.parse(fs.readFileSync(file + '.cancel', 'utf8')).token, token);
+  assert.equal(fs.existsSync(file + '.collected'), false);
+});
+
+for (const change of ['完成', '更换身份']) {
+  test('取消发布前核验最新记录，拒绝覆盖已' + change + '的任务', async t => {
+    const { config, taskId, file, pid, update } = runningProbe(t);
+    assert.equal(identityState(pid, '101'), 'ALIVE');
+    const request = new AbortController();
+    const cancelling = cancelTask(config, taskId, request.signal, () => request.abort());
+    update(change === '完成' ? { status: 'SUCCESS', phase: 'SUCCESS', finishedAt: 5000 } : { token: randomUUID() });
+    const result = await cancelling;
+    if (change === '完成') assert.equal(result.status, 'SUCCESS');
+    else assert.equal(result.errorCode, 'TASK_RECORD_INVALID');
+    assert.equal(fs.existsSync(file + '.cancel'), false);
+  });
+}
+
+test('10ms 等待预算只结束当前等待，立即查询仍等到同一 150ms 探测完成', async t => {
+  const { config, taskId, clock, pending, asyncProbe } = runningProbe(t);
+  clock.mock.restore();
+  const immediate = taskStatus(config, { task_id: taskId, wait_ms: 0 });
+  const bounded = taskStatus(config, { task_id: taskId, wait_ms: 10, wait_for: 'terminal' });
+  let completed = false;
+  const slow = sleep(150).then(() => { completed = true; pending.shift()!(null, '101'); });
+  const result = await bounded;
+  assert.equal(completed, false);
+  assert.equal(result.status, 'RUNNING');
+  assert.equal(result.managedProcess, 'UNKNOWN');
+  await slow;
+  assert.equal((await immediate).managedProcess, 'ALIVE');
+  assert.equal(asyncProbe.mock.callCount(), 1);
+});
+
+test('正数预算在首次观察前耗尽时不会退化为无期限的立即查询', async t => {
+  const { config, taskId, clock, pending } = runningProbe(t);
+  clock.mock.mockImplementationOnce(() => 9990);
+  const checking = taskStatus(config, { task_id: taskId, wait_ms: 10, wait_for: 'terminal' });
+  assert.equal(pending.length, 0);
+  const result = await checking;
+  assert.equal(result.status, 'RUNNING');
+  assert.equal(result.managedProcess, 'UNKNOWN');
+});
+
+test('身份缓存只复用匹配项，5 秒边界与心跳独立，强制核验和 PID 消失优先', t => {
+  const { pid, state, sync } = identityProbes(t);
+  assert.equal(identityState(pid, '101'), 'ALIVE');
+  state.now += 4999;
+  assert.equal(identityState(pid, '101'), 'ALIVE');
+  assert.equal(sync.mock.callCount(), 1);
+  state.now++;
+  assert.equal(identityState(pid, '101', state.now), 'ALIVE');
+  assert.equal(sync.mock.callCount(), 1);
+  assert.equal(identityState(pid, '101'), 'ALIVE');
+  assert.equal(sync.mock.callCount(), 2);
+  assert.equal(identityState(pid, '101', state.now, true), 'ALIVE');
+  assert.equal(sync.mock.callCount(), 3);
+  state.output = '202';
+  assert.equal(identityState(pid, '202', state.now), 'ALIVE');
+  state.output = '';
+  assert.equal(identityState(pid, '202', state.now, true), 'UNKNOWN');
+  state.output = '202';
+  assert.equal(identityState(pid, '202', state.now), 'ALIVE');
+  assert.equal(sync.mock.callCount(), 6);
+  state.alive = false;
+  assert.equal(identityState(pid, '202', state.now), 'EXITED');
+  assert.equal(sync.mock.callCount(), 6);
+});
+
+test('异步身份核验只合并同一 PID 和创建时间，独立撤销并共享同步缓存与探测参数', async t => {
+  const { pid, state, sync, asyncProbe, pending } = identityProbes(t);
+  const controller = new AbortController();
+  const cancelled = identityStateAsync(pid, '101', undefined, false, undefined, controller.signal);
+  const first = identityStateAsync(pid, '101');
+  assert.equal(pending.length, 1);
+  controller.abort();
+  assert.equal(await cancelled, 'UNKNOWN');
+  const other = identityStateAsync(pid, '202');
+  assert.equal(pending.length, 2);
+  pending.shift()!(null, '101');
+  pending.shift()!(null, '101\r\n');
+  assert.deepEqual(await Promise.all([first, other]), ['UNKNOWN', 'EXITED']);
+  assert.equal(identityState(pid, '101'), 'ALIVE');
+  assert.equal(sync.mock.callCount(), 0);
+  state.now += 6000;
+  assert.equal(await identityStateAsync(pid, '101', state.now), 'ALIVE');
+  const forced = identityStateAsync(pid, '101', state.now, true);
+  assert.equal(asyncProbe.mock.callCount(), 3);
+  pending.shift()!(Object.assign(new Error('aborted'), { code: 'ABORT_ERR' }), '');
+  assert.equal(await forced, 'UNKNOWN');
+  const retry = identityStateAsync(pid, '101', state.now);
+  pending.shift()!(null, '101');
+  assert.equal(await retry, 'ALIVE');
+  const mismatch = identityStateAsync(pid, '202', state.now);
+  pending.shift()!(null, '202');
+  assert.equal(await mismatch, 'ALIVE');
+  assert.equal(identityState(pid, '101', state.now, true), 'ALIVE');
+  const [file, args, options] = asyncProbe.mock.calls[0].arguments;
+  const syncArgs = sync.mock.calls[0].arguments as unknown[];
+  assert.deepEqual([file, args], syncArgs.slice(0, 2));
+  assert.equal((options as childProcess.ExecFileOptions).timeout, 5000);
+  assert.equal((options as childProcess.ExecFileOptions).env?.CODEX_FOR_AGY_IDENTITY_PID, String(pid));
+  state.alive = false;
+  assert.equal(await identityStateAsync(pid, '101', state.now), 'EXITED');
+  assert.equal(asyncProbe.mock.callCount(), 5);
+});
+
+test('异步探测启动抛错或返回无效值时保持 UNKNOWN，下次可重新探测', async t => {
+  const { pid, asyncProbe, pending } = identityProbes(t);
+  asyncProbe.mock.mockImplementationOnce(() => { throw new Error('spawn failed'); });
+  assert.equal(await identityStateAsync(pid, '101'), 'UNKNOWN');
+  const invalid = identityStateAsync(pid, '101');
+  pending.shift()!(null, 'invalid');
+  assert.equal(await invalid, 'UNKNOWN');
+  const retry = identityStateAsync(pid, '101');
+  pending.shift()!(null, '101');
+  assert.equal(await retry, 'ALIVE');
+  assert.equal(asyncProbe.mock.callCount(), 3);
+});
+
+test('等待撤销后迟到的探测失败可正常收尾，不能复用已消失 PID 的在途结果', async t => {
+  const { pid, state, pending, sync } = identityProbes(t);
+  const request = new AbortController();
+  const cancelled = identityStateAsync(pid, '101', undefined, false, undefined, request.signal);
+  request.abort();
+  assert.equal(await cancelled, 'UNKNOWN');
+  pending.shift()!(new Error('timed out'), '');
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const stale = identityStateAsync(pid, '101');
+  state.alive = false;
+  assert.equal(identityState(pid, '101'), 'EXITED');
+  state.alive = true;
+  pending.shift()!(null, '101');
+  assert.equal(await stale, 'UNKNOWN');
+  state.output = '202';
+  assert.equal(identityState(pid, '101'), 'EXITED');
+  assert.equal(sync.mock.callCount(), 1);
+});
+
+test('迟到的旧身份探测不能覆盖同步结果或强制重测后的新异步缓存', async t => {
+  const { pid, state, sync, pending } = identityProbes(t);
+  const old = identityStateAsync(pid, '101');
+  state.output = '202';
+  assert.equal(identityState(pid, '202', undefined, true), 'ALIVE');
+  pending.shift()!(null, '101');
+  assert.equal(await old, 'UNKNOWN');
+  assert.equal(identityState(pid, '202'), 'ALIVE');
+  assert.equal(sync.mock.callCount(), 1);
+  const slow = identityStateAsync(pid, '303');
+  const newer = identityStateAsync(pid, '303', undefined, true);
+  assert.equal(pending.length, 2);
+  pending.pop()!(null, '303');
+  assert.equal(await newer, 'ALIVE');
+  pending.shift()!(null, '202');
+  assert.equal(await slow, 'UNKNOWN');
+  assert.equal(identityState(pid, '303'), 'ALIVE');
+  assert.equal(sync.mock.callCount(), 1);
+});
+
+test('按 ID 观察等待异步探测并重读修订，目录列举与异步观察均利用最新心跳', async t => {
+  const { config, cwd, tasks } = fixture(t);
+  const dir = directory(config);
+  const { pid, state, sync, pending } = identityProbes(t);
+  const { taskId, file } = writeEntry(dir, cwd, { pid, createdAt: '101', status: 'RUNNING', phase: 'RUNNING',
+    finishedAt: undefined, lastObservedAt: state.now + 6000 });
+  assert.equal(identityState(pid, '101'), 'ALIVE');
+  state.now += 6000;
+  assert.equal((await tasks())[0].status, 'RUNNING');
+  assert.equal((await taskStatus(config, { task_id: taskId })).status, 'RUNNING');
+  assert.equal(sync.mock.callCount(), 1);
+  assert.equal(pending.length, 0);
+  state.now += 4000;
+  const checking = taskStatus(config, { task_id: taskId, view: 'summary' });
+  const waiting = waitTask(config, { task_id: taskId });
+  const cancelling = cancelTask(config, taskId);
+  assert.equal(pending.length, 1);
+  const record = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
+  fs.writeFileSync(file + '.json', JSON.stringify({ ...record, revision: 3, status: 'SUCCESS', phase: 'SUCCESS', finishedAt: state.now }));
+  pending.shift()!(null, '202');
+  for (const result of await Promise.all([checking, waiting, cancelling])) {
+    assert.equal(result.status, 'SUCCESS');
+    assert.equal(result.revision, 3);
+  }
+  assert.equal(fs.existsSync(file + '.cancel'), false);
+  assert.equal(fs.existsSync(file + '.recovered'), false);
+  assert.equal(sync.mock.callCount(), 1);
 });
 
 test('并发清理留下 .pruning 中间态时无锁列出任务仍成功', async t => {

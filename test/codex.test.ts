@@ -1,8 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execute } from '../src/codex/index.js';
-import { clean } from '../src/codex/rpc.js';
+import { clean, Rpc } from '../src/codex/rpc.js';
+import { envValue, windowsBaseEnv, windowsPowerShellPath, windowsSystemRoot } from '../src/shared/env.js';
 import type { Progress } from '../src/types.js';
 
 const config = { codexPath: fileURLToPath(new URL('./fixtures/mock-codex.mjs', import.meta.url)),
@@ -10,6 +15,62 @@ const config = { codexPath: fileURLToPath(new URL('./fixtures/mock-codex.mjs', i
 function ask(prompt: string, controller = new AbortController(), callback = (_p: Progress) => {}) {
   return execute(config, 'ask', { prompt, workspace_dir: process.cwd() }, controller.signal, callback);
 }
+
+test('极简 Windows 环境按大小写无关的键解析系统目录、搜索路径和 Job 模块目录', () => {
+  const input = { SYSTEMROOT: 'D:\\Win', path: 'D:\\bin', appdata: 'D:\\user', tMp: 'D:\\tmp', psmodulepath: 'custom' };
+  assert.equal(envValue(input, 'PATH'), 'D:\\bin');
+  assert.equal(envValue(input, 'APPDATA'), 'D:\\user');
+  assert.equal(windowsSystemRoot({ wInDiR: 'E:\\Win' }), 'E:\\Win');
+  assert.equal(windowsSystemRoot({}), 'C:\\Windows');
+  const ps = 'D:\\Win\\System32\\WindowsPowerShell\\v1.0';
+  assert.equal(windowsPowerShellPath(input), ps + '\\powershell.exe');
+  const env = windowsBaseEnv(input, { systemPowerShellModules: true });
+  assert.equal(env.SystemRoot, input.SYSTEMROOT);
+  assert.equal(env.WINDIR, input.SYSTEMROOT);
+  assert.equal(env.PATH, input.path);
+  assert.equal(env.APPDATA, input.appdata);
+  assert.equal(env.ComSpec, 'D:\\Win\\System32\\cmd.exe');
+  assert.equal(env.TEMP, input.tMp);
+  assert.equal(env.TMP, input.tMp);
+  assert.equal(env.PSModulePath, ps + '\\Modules');
+  assert.equal('SYSTEMROOT' in env || 'psmodulepath' in env, false);
+  assert.equal(envValue(windowsBaseEnv(input), 'PSModulePath'), 'custom');
+});
+
+test('Rpc 在 Windows 剥离混合大小写的父会话变量，只有 WindowsApps 保留桌面沙箱设置',
+  { skip: process.platform !== 'win32' }, t => {
+    const parent = process.env;
+    const session = ['codex_thread_id', 'Codex_Session_Id', 'CODEX_mcp_parent_PID', 'codex_MCP_parent_binding',
+      'codex_APP_tools_pipe_path', 'codex_internal_originator_OVERRIDE'];
+    const desktop = ['codex_windows_registered_CORE', 'Codex_Windows_Sandbox_Package_Family', 'codex_app_runtime_cli_path'];
+    const env = Object.fromEntries([...session, ...desktop, 'codex_for_agy_child', 'CODEX_THREAD_ID', 'CODEX_HOME']
+      .map(key => [key, 'parent']));
+    const sent: NodeJS.ProcessEnv[] = [];
+    const spawn = t.mock.method(childProcess, 'spawn', (_cmd: string, _args: string[], options: childProcess.SpawnOptions) => {
+      sent.push(options.env!);
+      throw new Error('captured');
+    });
+    const stat = t.mock.method(fs, 'statSync', () => ({ isFile: () => true }));
+    syncBuiltinESMExports();
+    try {
+      process.env = env;
+      for (const folder of ['standalone', 'WindowsApps']) {
+        const codexPath = path.join(process.cwd(), folder, 'codex.exe');
+        assert.throws(() => new Rpc({ ...config, codexPath }, process.cwd()), /captured/);
+        const child = sent.at(-1)!;
+        for (const name of session) assert.equal(envValue(child, name), undefined, name);
+        for (const name of desktop) assert.equal(envValue(child, name), folder === 'WindowsApps' ? 'parent' : undefined, name);
+        assert.deepEqual(Object.keys(child).filter(key => key.toUpperCase() === 'CODEX_FOR_AGY_CHILD'), ['CODEX_FOR_AGY_CHILD']);
+        assert.equal(child.CODEX_FOR_AGY_CHILD, '1');
+        assert.equal(child.CODEX_HOME, 'parent');
+      }
+    } finally {
+      process.env = parent;
+      spawn.mock.restore();
+      stat.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
 
 test('响应前的终态被保留，忽略其他线程或轮次的终态', async () => {
   const r = await ask('[early][foreign]');

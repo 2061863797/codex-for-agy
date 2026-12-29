@@ -3,10 +3,10 @@
 本插件适用于 **Antigravity CLI 与桌面应用**（**暂不兼容 Antigravity 独立 IDE**），将指定任务安全委派给本机 Codex CLI 执行。解压 ZIP 即可安装，包内已自带服务代码与全部生产依赖，无需保留源码仓库或执行 `npm install`。
 
 - **5 个内置工具**：`codex_ask`（只读分析/复核）、`codex_code`（工作区授权编码）、`codex_status`（进度、结果、模型、额度与找回任务）、`codex_wait`（后台主动唤醒等待，默认 `background: "always"` + `view: "summary"`）、`codex_cancel_task`（取消并核验终态）。
-- **协作资产**：`/codex` 工具协作技能（`skills/codex/SKILL.md`）、`/codex-collab` 双模型细分协同开发技能（`skills/codex-collab/SKILL.md`）与 `codex-delegation.md` 常驻规则，约定授权边界、任务路由、并行 Worktree、后台主动唤醒与验收规范。
+- **协作资产**：`/codex` 工具协作与多轮交谈技能（`skills/codex/SKILL.md`，要求交谈/讨论时多轮来回直至双方确认合适再汇总）、`/codex-完美协作` 双模型项目协同技能（`skills/codex-完美协作/SKILL.md` 及按需模板 `references/templates.md`，仅在明确肯定句调用 `/codex-完美协作` 或请求“用完美协作处理当前任务”时激活，涵盖三档节奏、多轮碰撞双边收敛、同级 Worktree 前置门禁与新会话冷眼复核），以及 `codex-delegation.md` 常驻规则。
 - **详细参数与排错参考**：完整工具协议、JSON 示例与错误码说明见随包附带的 [USAGE.md](USAGE.md)。
 - **结果协议** 所有工具使用 `schemaVersion: 3`。`codex_status` 与 `codex_wait` 使用 `{ schemaVersion, kind, data }` 封装。读取旧任务时会把 `FAILED` 映射为 `ERROR`，把 `CODEX` 失败阶段映射为 `CLI`，保留原始记录。
-- **判断任务状态** 启动回执挂起时仍会记录进度。服务核对启动回执或本次用户消息标识后才发送中断或采纳完成结果。出现 `TURN_START_UNCONFIRMED` 时，即使 `executionStarted` 为 `false`，也请先核查原任务和工作区，避免重复执行。进程退出待确认时继续查询原任务。执行超时后，`status` 和 `executionStatus` 均为 `TIMEOUT`。
+- **判断任务状态** 启动回执挂起时仍会记录进度。服务核对启动回执或本次用户消息标识后才发送中断或采纳完成结果。出现 `TURN_START_UNCONFIRMED` 时，即使 `executionStarted` 为 `false`，也请先核查原任务和工作区，避免重复执行。进程退出待确认（`PROCESS_TERMINATION_UNCONFIRMED`）时可查看 `identityDiagnostic` 脱敏摘要并继续查询原任务；查询已有任务遇状态不可用（`STATE_UNAVAILABLE`）会返回 `managedProcess: "UNKNOWN"`，请按原 ID 复查勿盲目重提。执行超时后，`status` 和 `executionStatus` 均为 `TIMEOUT`。
 
 > 全局安装与项目级安装（`.agents/plugins/codex-for-agy/`）请二选一，避免重复加载导致工具冲突。
 
@@ -46,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 - **单项目安装**：将整个解压目录复制到该项目的 `.agents/plugins/codex-for-agy/` 下（项目须为可信工作区，否则可执行组件不会加载）。
 
-安装完成后打开一个新会话，确认 `/codex`、`/codex-collab` 技能与 `codex` MCP 服务均已加载。
+安装完成后打开一个新会话，确认 `/codex`、`/codex-完美协作` 技能与 `codex` MCP 服务均已加载。
 
 ## 自检与指定 Codex 路径
 
@@ -150,7 +150,7 @@ config.example.json     用户配置示例
 LICENSE / NOTICE        MIT 许可与第三方依赖声明
 assets/                 插件图标资源
 skills/codex/           /codex 工具协作技能（SKILL.md）
-skills/codex-collab/    /codex-collab 双模型细分协同开发技能（SKILL.md）
+skills/codex-完美协作/   /codex-完美协作 双模型细分协同开发技能（SKILL.md 与 references/templates.md）
 rules/                  授权与防回调规则（codex-delegation.md）
 dist/                   编译后的 MCP 服务与后台 worker 运行时
 node_modules/           打包随附的生产运行依赖

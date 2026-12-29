@@ -7,21 +7,37 @@ import { DEBUG_LOG_SOFT_LIMIT, MAX_PARTIAL_RESPONSE_CHARS } from '../shared/sani
 import { armJob } from './job.js';
 import { requireSelfIdentity } from './identity.js';
 import { reportChanges, snapshot } from './changes.js';
-import { bindingFor, key, read, readTask, register, save, stopReason, taskIdPattern, TaskError, workspace, type Launch, type Task } from './store.js';
+import { bindingFor, key, read, readTask, register, retryIo, save, stopReason, taskIdPattern, TaskError, workspace, type Launch, type Task } from './store.js';
 
 function log(file: string, task: Task): void {
   if (!task.debugLogPath) return;
   const target = file + '.log';
   try {
-    const size = fs.lstatSync(target, { throwIfNoEntry: false })?.size ?? 0;
-    if (size > DEBUG_LOG_SOFT_LIMIT) return;
+    const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    const limit = BigInt(DEBUG_LOG_SOFT_LIMIT);
+    if (stat && (!stat.isFile() || stat.nlink !== 1n)) {
+      task.debugLogPath = undefined;
+      return;
+    }
+    if (stat && stat.size > limit) return;
     // 日志只写生命周期和计数，不收集原始提示、命令、正文、账号及令牌。
     const entry = { time: Date.now(), status: task.status, phase: task.phase,
       progress: { files: task.progress.files, commands: task.progress.commands,
         filesRead: task.progress.filesRead ?? 0, filesChanged: task.progress.filesChanged ?? 0,
         commandsRun: task.progress.commandsRun ?? task.progress.commands, toolCalls: task.progress.toolCalls ?? 0 },
       errorCode: task.errorCode };
-    fs.appendFileSync(target, JSON.stringify(entry) + '\n', { mode: 0o600 });
+    const { O_WRONLY, O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW } = fs.constants;
+    const fd = fs.openSync(target, O_WRONLY | (stat ? O_APPEND : O_CREAT | O_EXCL) | (O_NOFOLLOW ?? 0), 0o600);
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.nlink !== 1n || stat && (opened.dev !== stat.dev || opened.ino !== stat.ino)) {
+        task.debugLogPath = undefined;
+        return;
+      }
+      if (opened.size > limit) return;
+      const line = Buffer.from(JSON.stringify(entry) + '\n');
+      if (fs.writeSync(fd, line) !== line.length) task.debugLogPath = undefined;
+    } finally { fs.closeSync(fd); }
   } catch { task.debugLogPath = undefined; }
 }
 
@@ -179,7 +195,7 @@ async function main(): Promise<void> {
     if (launch.token !== token || launch.mode !== task.mode || launch.input.workspace_dir !== task.workspaceDir) {
       throw new TaskError('WORKER_BINDING_INVALID', '任务与启动参数不匹配。');
     }
-    fs.unlinkSync(file + '.launch');
+    retryIo(() => fs.unlinkSync(file + '.launch'));
   } catch (e) {
     fail(task, e);
     task.finishedAt = Date.now();

@@ -19,12 +19,23 @@ export function obj(value: unknown): Obj {
 export const str = (v: unknown): string => typeof v === 'string' ? v : '';
 
 export function redact(message: string): string {
-  // 保留认证方案，遮住后面的凭据。旧版记录可能只将方案替换成了 [已隐藏]。
-  return message.replace(/(authorization["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic|\[已隐藏\])[ \t]+["']?)?)[^\s"',}]+/gi, '$1[已隐藏]')
-    .replace(/(Bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[已隐藏]')
+  // 认证方案可能在引号内或外。旧记录可能只遮住了方案，未闭合的引号按行尾截断。
+  const credential = /(authorization["']?\s*[:=]\s*(?:(?:Bearer|Basic|\[已隐藏\])[ \t]+)?|Bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password)["']?\s*[:=]\s*)("(?:[^"\\\r\n]|\\[^\r\n])*["\\]?|'(?:[^'\\\r\n]|\\[^\r\n])*['\\]?|[^\s"',}]+)/gi;
+  return message.replace(credential, (_, prefix: string, value: string) => {
+    const quote = value[0];
+    if (quote !== '"' && quote !== "'") {
+      // 无方案的认证值加引号，避免再次清洗时将占位符误认作旧版认证方案。
+      return prefix + (/^authorization["']?\s*[:=]\s*$/i.test(prefix) ? '"[已隐藏]"' : '[已隐藏]');
+    }
+    const scheme = /^authorization/i.test(prefix) ? value.slice(1).match(/^(?:Bearer|Basic|\[已隐藏\])[ \t]+/i)?.[0] : '';
+    return prefix + quote + (scheme ?? '') + '[已隐藏]' + quote;
+  })
     .replace(/\bsk-[a-zA-Z0-9_-]{12,}/g, '[已隐藏]');
 }
 
 export function clean(message: string): string {
-  return redact(message).slice(0, MAX_ERROR_CHARS);
+  const safe = redact(message);
+  // 截断可能只留下认证方案的一部分，按可见文本再遮一次。
+  if (safe.length <= MAX_ERROR_CHARS) return safe;
+  return redact(safe.slice(0, MAX_ERROR_CHARS)).slice(0, MAX_ERROR_CHARS);
 }

@@ -8,15 +8,20 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { Config, Mode, TaskInput, ToolResult, StatusInput, WaitInput } from '../types.js';
 import { clean, DEBUG_LOG_SOFT_LIMIT, HEARTBEAT_INTERVAL_MS, MAX_DEBUG_LOG_BYTES,
   MAX_DEBUG_LOG_PATH_CHARS } from '../shared/sanitize.js';
-import { captureCreatedAt, identityState, pidExists } from './identity.js';
-import { confirmedJobPair, stopped } from './job.js';
+import { captureCreatedAt, identityState, identityStateAsync, pidExists, type IdentityState } from './identity.js';
+import { confirmedJobPair, readJobError, stopped } from './job.js';
 import { absent, bindingFor, coordinate, directory, key, lookup, MAX_COMPLETED_TASKS, overlaps, readTask, recoverExit,
   TASK_ARTIFACTS, taskIdPattern, TaskError, workspace, write, writeTaskMarker, type Launch, type Task } from './store.js';
 
-function failure(e: unknown, taskId?: string): ToolResult {
-  return e instanceof TaskError
-    ? { status: 'FAILED', errorCode: e.code, error: e.message, taskId }
-    : { status: 'FAILED', errorCode: 'STATE_UNAVAILABLE', error: '任务状态不可用，请检查本机目录权限与硬链接支持。', taskId };
+function failure(e: unknown, taskId?: string, stage: 'PREPARING' | 'QUERY' = 'PREPARING'): ToolResult {
+  const errorCode = e instanceof TaskError ? e.code : 'STATE_UNAVAILABLE';
+  const error = e instanceof TaskError ? e.message : '任务状态不可用，请检查本机目录权限与硬链接支持。';
+  const result: ToolResult = { status: 'FAILED', errorCode, error, taskId };
+  if (stage === 'QUERY' && errorCode !== 'INVALID_ARGUMENT' && errorCode !== 'INVALID_WORKSPACE') {
+    result.failureStage = 'QUERY';
+    if (taskId && errorCode !== 'TASK_NOT_FOUND') result.managedProcess = 'UNKNOWN';
+  }
+  return result;
 }
 
 function fileFor(dir: string, id: string): string {
@@ -113,35 +118,71 @@ function posixGroupStopped(pid: number): boolean {
   catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; }
 }
 
+function withJobDiagnostic(file: string, task: Task): Task {
+  if (task.errorCode !== 'PROCESS_TERMINATION_UNCONFIRMED') return task;
+  const diagnostic = readJobError(file);
+  return diagnostic ? { ...task, identityDiagnostic: diagnostic } : task;
+}
+
+function observationPlan(file: string, task: Task) {
+  const receipt = process.platform === 'win32' && task.armed && stopped(file, task.token);
+  return { receipt, needsIdentity: task.finishedAt === undefined && !receipt };
+}
+
+function observe(file: string, task: Task): Task {
+  const { receipt, needsIdentity } = observationPlan(file, task);
+  let probed = false;
+  const identity = needsIdentity
+    ? identityState(task.pid, task.createdAt, task.lastObservedAt, false, () => { probed = true; }) : undefined;
+  return afterIdentity(file, task, receipt, identity, probed, observe);
+}
+
+async function observeAsync(file: string, task: Task, signal?: AbortSignal): Promise<Task> {
+  const { receipt, needsIdentity } = observationPlan(file, task);
+  let probed = false;
+  const identity = needsIdentity
+    ? await identityStateAsync(task.pid, task.createdAt, task.lastObservedAt, false, () => { probed = true; }, signal) : undefined;
+  return afterIdentity(file, task, receipt, identity, probed, (name, fresh) => observeAsync(name, fresh, signal));
+}
+
 // worker 先持久化结果，再退出。Windows 只有独立观察到整个 Job 退出时才公开终态、允许重新提交。
 // 进程无完整结果即退出时，通过 recoverExit() 首次原子写 .recovered 固化恢复结论，后续重读保持幂等。
-function observe(file: string, task: Task): Task {
-  const windows = process.platform === 'win32';
-  const receipt = windows && task.armed && stopped(file, task.token);
+function afterIdentity<T extends Task | Promise<Task>>(file: string, task: Task, receipt: boolean, identity: IdentityState | undefined,
+  probed: boolean, observeAgain: (file: string, fresh: Task) => T): Task | T {
+  const confirmed = () => !task.armed || (process.platform === 'win32' ? receipt : posixGroupStopped(task.pid));
+  let exited = task.finishedAt !== undefined && confirmed();
+  let recovery: ReturnType<typeof recoverExit> | undefined;
+  const checkExit = !exited && (identity === 'EXITED' || receipt || task.finishedAt !== undefined);
+  if (probed || checkExit) {
+    // 读取快照之后 worker 可能刚完成交接或启动 Job，不能据旧记录解除目录互斥。
+    const fresh = readTask(file);
+    if (!fresh || fresh.token !== task.token) throw new TaskError('TASK_RECORD_INVALID', '任务身份发生变化。');
+    if (fresh.revision !== task.revision) return observeAgain(file, fresh);
+  }
+  if (checkExit) {
+    receipt ||= process.platform === 'win32' && task.armed && stopped(file, task.token);
+    exited = confirmed();
+    if (exited && task.finishedAt === undefined) recovery = recoverExit(file, task, receipt);
+  }
+  return withJobDiagnostic(file, observationSnapshot(task, identity, exited, recovery, Date.now()));
+}
+
+function observationSnapshot(task: Task, identity: IdentityState | undefined, exited: boolean,
+  recovery: ReturnType<typeof recoverExit> | undefined, now: number): Task {
+  if (identity === 'ALIVE') return task;
+  if (identity === 'UNKNOWN') return { ...task, managedProcess: 'UNKNOWN' };
   // worker 停写后仍有两次可见变化。退出待确认和确认退出各占一个版本，不回写旧记录。
-  const terminalRevision = task.revision + (task.armed ? 2 : 1);
-  if (task.finishedAt !== undefined && (receipt || !task.armed || !windows && posixGroupStopped(task.pid))) {
-    return task.armed ? { ...task, revision: terminalRevision } : task;
-  }
-  if (task.finishedAt === undefined && !receipt) {
-    const identity = identityState(task.pid, task.createdAt);
-    if (identity === 'ALIVE') return task;
-    if (identity === 'UNKNOWN') return { ...task, managedProcess: 'UNKNOWN' };
-  }
-  // 读取快照之后 worker 可能刚完成交接或启动 Job，不能据旧记录解除目录互斥。
-  const fresh = readTask(file);
-  if (!fresh || fresh.token !== task.token) throw new TaskError('TASK_RECORD_INVALID', '任务身份发生变化。');
-  if (fresh.revision !== task.revision) return observe(file, fresh);
-  if (task.armed && !(windows ? receipt : posixGroupStopped(task.pid))) {
-    const overdue = task.finishedAt === undefined || Date.now() - task.finishedAt > 10_000;
+  if (!exited) {
+    const overdue = task.finishedAt === undefined || now - task.finishedAt > 10_000;
     return { ...task, status: 'RUNNING', phase: 'STOPPING', executionStatus: 'STOPPING', managedProcess: 'UNKNOWN',
       revision: task.revision + Number(overdue), response: undefined, finishedAt: undefined, errorMessage: undefined,
       failureStage: overdue ? 'STOPPING' : undefined,
       errorCode: overdue ? 'PROCESS_TERMINATION_UNCONFIRMED' : undefined,
       error: overdue ? '未能确认进程树已退出，继续保留目录占用。请按原任务 ID 复查。' : undefined };
   }
-  if (task.finishedAt !== undefined) return { ...task, revision: terminalRevision };
-  const { status, finishedAt } = recoverExit(file, task, receipt);
+  const terminalRevision = task.revision + (task.armed ? 2 : 1);
+  if (!recovery) return task.armed ? { ...task, revision: terminalRevision } : task;
+  const { status, finishedAt } = recovery;
   const errorCode = status === 'FAILED' ? 'WORKER_INTERRUPTED' : status;
   return { ...task, status, phase: status, finishedAt, lastObservedAt: finishedAt, revision: terminalRevision, errorCode,
     executionStatus: errorCode, errorMessage: undefined, managedProcess: 'EXITED',
@@ -174,10 +215,13 @@ function present(task: Task, summary = false): ToolResult {
   return { ...result, ...(rawLog ? { rawLog } : {}), elapsedSeconds, deadlineAt: deadline, ...(summary ? { summary: true } : {}) };
 }
 
-function get(file: string): Task & { resumeAvailable?: false } {
+function requiredTask(file: string): Task {
   const task = readTask(file);
   if (!task) throw new TaskError('TASK_NOT_FOUND', '未找到该任务，请确认原 taskId。');
-  const observed = observe(file, task);
+  return task;
+}
+
+function checkResume(file: string, task: Task, observed: Task): Task & { resumeAvailable?: false } {
   // 进度可能先于会话登记落盘。异常退出后保留线程 ID 供核查，只为能在原目录查到的会话生成续接示例。
   if (task.finishedAt === undefined && observed.finishedAt !== undefined
     && observed.status !== 'SUCCESS' && observed.conversationId) {
@@ -185,6 +229,11 @@ function get(file: string): Task & { resumeAvailable?: false } {
     catch { return { ...observed, resumeAvailable: false }; }
   }
   return observed;
+}
+
+async function getAsync(file: string, signal?: AbortSignal) {
+  const task = requiredTask(file);
+  return checkResume(file, task, await observeAsync(file, task, signal));
 }
 
 function collect(file: string, task: Task, summary = false, signal?: AbortSignal,
@@ -347,19 +396,22 @@ export type TaskProgressListener = (task: ToolResult, heartbeat?: boolean) => vo
 export async function submitTask(config: Config, mode: Mode, input: TaskInput, signal?: AbortSignal,
   onProgress?: TaskProgressListener): Promise<ToolResult> {
   let file: string | undefined;
-  const end = Date.now() + (input.timeout_minutes ?? 0.75) * 60_000;
+  const started = Date.now();
+  const end = started + (input.timeout_minutes ?? DEFAULT_SYNC_WAIT_MINUTES) * 60_000;
   try {
     if (signal?.aborted) return { status: 'CANCELLED', errorCode: 'CANCELLED', error: '请求已撤销，任务未提交。' };
     file = start(config, mode, input);
     if (input.async_mode) {
-      const result = present(get(file));
+      const task = requiredTask(file);
+      const result = present(checkResume(file, task, observe(file, task)));
       onProgress?.(result, false);
       return result;
     }
-    return await wait(file, end, undefined, signal, onProgress);
-  } catch (e) { return failure(e, file && path.basename(file)); }
+    return await wait(file, end, started, undefined, signal, onProgress);
+  } catch (e) { return failure(e, file && path.basename(file), file ? 'QUERY' : 'PREPARING'); }
 }
 
+export const DEFAULT_SYNC_WAIT_MINUTES = 0.75;
 export const DEFAULT_WAIT_MINUTES = 60;
 
 async function waitSlice(ms: number, signal?: AbortSignal): Promise<void> {
@@ -372,12 +424,29 @@ function pollInterval(idleTicks: number): number {
   if (idleTicks < 10) return 100;
   if (idleTicks < 20) return 250;
   if (idleTicks < 30) return 500;
-  return 1000;
+  if (idleTicks < 40) return 1000;
+  return 2000;
 }
 
-async function wait(file: string, end: number, input?: StatusInput, signal?: AbortSignal,
+async function wait(file: string, end: number, started: number, input?: StatusInput, signal?: AbortSignal,
   onProgress?: TaskProgressListener, validate?: (result: ToolResult) => void): Promise<ToolResult> {
-  const initial = get(file);
+  const bounded = end > started;
+  // 立即查询仍需完成首次核验。有界等待只撤销本次观察，不终止其他请求共享的探针。
+  async function poll() {
+    if (!bounded || signal?.aborted) return getAsync(file, signal);
+    const remaining = Math.max(0, end - Date.now());
+    if (!remaining) return getAsync(file, AbortSignal.abort());
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = setTimeout(abort, remaining);
+    signal?.addEventListener('abort', abort, { once: true });
+    try { return await getAsync(file, controller.signal); }
+    finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    }
+  }
+  const initial = await poll();
   let task = initial;
   let revision = Number(task.revision) || 0;
   let notifiedAt = Date.now();
@@ -390,7 +459,7 @@ async function wait(file: string, end: number, input?: StatusInput, signal?: Abo
     const remaining = end - Date.now();
     await waitSlice(Math.max(1, Math.min(pollInterval(idleTicks), remaining)), signal);
     if (signal?.aborted) break;
-    task = get(file);
+    task = await poll();
     const currentRevision = Number(task.revision) || 0;
     const changed = currentRevision !== revision;
     idleTicks = changed ? 0 : idleTicks + 1;
@@ -411,15 +480,17 @@ export async function waitTask(config: Config, input: WaitInput, signal?: AbortS
     const dir = directory(config);
     const waitMs = Math.round((input.timeout_minutes ?? DEFAULT_WAIT_MINUTES) * 60_000);
     const view = input.view ?? 'summary';
+    const started = Date.now();
     return await wait(
       fileFor(dir, input.task_id),
-      Date.now() + waitMs,
+      started + waitMs,
+      started,
       { task_id: input.task_id, wait_for: 'terminal', view },
       signal,
       onProgress,
       validate
     );
-  } catch (e) { return failure(e, input.task_id); }
+  } catch (e) { return failure(e, input.task_id, 'QUERY'); }
 }
 
 export async function taskStatus(config: Config, input: StatusInput, signal?: AbortSignal,
@@ -434,17 +505,27 @@ export async function taskStatus(config: Config, input: StatusInput, signal?: Ab
           ({ taskId, mode, workspaceDir, startedAt, finishedAt, status, phase, revision, errorCode }) =>
             ({ taskId, mode, workspaceDir, startedAt, finishedAt, status, phase, revision, errorCode })) };
     }
-    return await wait(fileFor(dir, input.task_id!), Date.now() + (input.wait_ms ?? 0), input, signal, onProgress, validate);
-  } catch (e) { return failure(e, input.task_id); }
+    const started = Date.now();
+    return await wait(fileFor(dir, input.task_id!), started + (input.wait_ms ?? 0), started, input, signal, onProgress, validate);
+  } catch (e) { return failure(e, input.task_id, 'QUERY'); }
 }
 
 export async function cancelTask(config: Config, taskId: string, signal?: AbortSignal,
   onProgress?: TaskProgressListener, validate?: (result: ToolResult) => void): Promise<ToolResult> {
+  if (signal?.aborted) return taskStatus(config, { task_id: taskId }, signal);
   try {
     const file = fileFor(directory(config), taskId);
-    const task = get(file);
+    const task = await getAsync(file, signal);
+    if (signal?.aborted) return present(task);
     if (task.status !== 'RUNNING') return collect(file, task, false, signal, validate);
+    const fresh = readTask(file);
+    if (!fresh || fresh.token !== task.token) throw new TaskError('TASK_RECORD_INVALID', '任务身份发生变化。');
+    if (fresh.status !== 'RUNNING' || fresh.finishedAt !== undefined) {
+      return collect(file, await observeAsync(file, fresh, signal), false, signal, validate);
+    }
+    if (signal?.aborted) return present(task);
     write(file + '.cancel', { token: task.token, time: Date.now() }, true);
-    return await wait(file, Date.now() + 18_000, { task_id: taskId }, signal, onProgress, validate);
-  } catch (e) { return failure(e, taskId); }
+    const started = Date.now();
+    return await wait(file, started + 18_000, started, { task_id: taskId }, signal, onProgress, validate);
+  } catch (e) { return failure(e, taskId, 'QUERY'); }
 }

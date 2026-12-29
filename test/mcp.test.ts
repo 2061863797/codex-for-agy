@@ -241,11 +241,16 @@ test('v3 查询旧超时记录先等退出凭据，随后恢复真实终态且�
   writeFileSync(file + '.json', original);
   let after_revision: number | undefined;
   if (process.platform === 'win32') {
+    writeFileSync(file + '.job-error', 'Job failed access_token=private-value');
     const pending = await call(client, 'codex_status', { task_id });
     assert.equal(pending.status, 'RUNNING');
     assert.equal(pending.currentPhase, 'STOPPING');
     assert.equal(pending.managedProcess, 'UNKNOWN');
     assert.equal(pending.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+    assert.equal(pending.identityDiagnostic, 'Job failed access_token=[已隐藏]');
+    const summary = await call(client, 'codex_wait', { task_id });
+    assert.equal(summary.identityDiagnostic, pending.identityDiagnostic);
+    assert.equal(readFileSync(file + '.json', 'utf8'), original);
     assert.equal(pending.failureStage, 'STOPPING');
     assert.equal(pending.executionStatus, 'STOPPING');
     assert.equal(pending.finishedAt, null);
@@ -260,6 +265,7 @@ test('v3 查询旧超时记录先等退出凭据，随后恢复真实终态且�
   assert.equal(terminal.unchanged, false);
   if (after_revision !== undefined) assert.ok(Number(terminal.revision) > after_revision);
   assert.equal(terminal.status, 'TIMEOUT');
+  assert.equal(terminal.identityDiagnostic, null);
   assert.equal(terminal.executionStatus, 'TIMEOUT');
   assert.equal(terminal.managedProcess, 'EXITED');
   assert.equal(terminal.deadlineAt, new Date(2000).toISOString());

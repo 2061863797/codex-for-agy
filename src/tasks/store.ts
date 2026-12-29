@@ -163,7 +163,7 @@ export function directory(config: Config): string {
 const TRANSIENT_FS = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const HARDLINK_ERROR_CODES = new Set(['EXDEV', 'ENOTSUP', 'ENOSYS', 'EMLINK']);
 
-function retryIo<T>(action: () => T): T {
+export function retryIo<T>(action: () => T): T {
   for (let attempt = 0; ; attempt++) {
     try { return action(); }
     catch (e) {

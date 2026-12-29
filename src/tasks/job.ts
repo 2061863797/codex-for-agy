@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { windowsBaseEnv } from '../shared/env.js';
+import { clean } from '../shared/sanitize.js';
 import { powershellPath, requireSelfIdentity } from './identity.js';
 
 // 在 worker 启动 App Server 前创建守护进程。守护进程自身不属于这个 Job，
@@ -61,8 +61,21 @@ public static class WorkerJob {
                 for (var i=0; i<400; ++i) {
                     if (!QueryInformationJobObject(job, 1, info, 48, IntPtr.Zero)) throw new Win32Exception();
                     if (BitConverter.ToUInt32(info, 40) == 0) {
-                        File.WriteAllText(file + ".stopping", token);
-                        File.Move(file + ".stopping", file + ".stopped");
+                        var observed = DateTime.UtcNow;
+                        for (var attempt = 0; attempt < 5; ++attempt) {
+                            try {
+                                if (File.Exists(file + ".stopped") && File.ReadAllText(file + ".stopped") == token) return;
+                                if (!File.Exists(file + ".stopping") || File.ReadAllText(file + ".stopping") != token) {
+                                    File.WriteAllText(file + ".stopping", token);
+                                    File.SetLastWriteTimeUtc(file + ".stopping", observed);
+                                }
+                                File.Move(file + ".stopping", file + ".stopped");
+                                break;
+                            } catch (Exception e) {
+                                if (attempt == 4 || !(e is IOException || e is UnauthorizedAccessException)) throw;
+                                Thread.Sleep(25);
+                            }
+                        }
                         return;
                     }
                     if (i == 0) TerminateJobObject(job, 1);
@@ -81,36 +94,30 @@ public static class WorkerJob {
 `;
 
 function jobEnv(file: string, token: string, deadline?: number): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  const root = env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows';
-  const system = path.join(root, 'System32');
-  const temp = env.TEMP || env.TMP || tmpdir();
-  const defaults: Record<string, string> = {
-    SystemRoot: root,
-    WINDIR: root,
-    ComSpec: path.join(system, 'cmd.exe'),
-    PATHEXT: '.COM;.EXE;.BAT;.CMD',
-    TEMP: temp,
-    TMP: temp,
-    PSModulePath: path.join(path.dirname(powershellPath), 'Modules')
-  };
-  for (const [name, fallback] of Object.entries(defaults)) {
-    let value = fallback;
-    for (const key of Object.keys(env)) {
-      if (key.toLowerCase() !== name.toLowerCase()) continue;
-      if (name !== 'PSModulePath' && env[key]?.trim()) value = env[key]!;
-      delete env[key];
-    }
-    env[name] = value;
-  }
   return {
-    ...env,
+    ...windowsBaseEnv(process.env, { systemPowerShellModules: true }),
     CFA_WORKER_PID: String(process.pid),
     CFA_WORKER_TIME: requireSelfIdentity() ?? '',
     CFA_FILE: file,
     CFA_TOKEN: token,
     CFA_DEADLINE: String(deadline ?? 0)
   };
+}
+
+export function readJobError(file: string): string | undefined {
+  const target = file + '.job-error';
+  try {
+    const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.nlink !== 1n) return;
+    const fd = fs.openSync(target, 'r');
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== stat.dev || opened.ino !== stat.ino) return;
+      const buffer = Buffer.alloc(4096);
+      const bytes = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      return clean(buffer.toString('utf8', 0, bytes)).slice(0, 512) || undefined;
+    } finally { fs.closeSync(fd); }
+  } catch { /* 诊断不可读时保留原退出判定。 */ }
 }
 
 export async function armJob(file: string, token: string, deadline?: number): Promise<void> {
@@ -129,7 +136,7 @@ export async function armJob(file: string, token: string, deadline?: number): Pr
   while (Date.now() < deadlineAt) {
     if (failure) throw failure;
     if (watcher.exitCode !== null) {
-      const detail = fs.existsSync(file + '.job-error') ? fs.readFileSync(file + '.job-error','utf8') : watcher.exitCode;
+      const detail = readJobError(file) ?? String(watcher.exitCode);
       throw new Error('Windows Job 初始化失败 ' + detail);
     }
     try {

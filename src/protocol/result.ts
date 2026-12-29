@@ -10,15 +10,47 @@ const PublicStatusSchema = z.enum(['RUNNING', 'SUCCESS', 'ERROR', 'CANCELLED', '
 const PhaseSchema = z.enum(['PREPARING', 'ANALYZING', 'CODING', 'STOPPING', 'IDLE']);
 const ManagedProcessSchema = z.enum(['NOT_STARTED', 'ALIVE', 'EXITED', 'UNKNOWN']);
 const FailureStageSchema = z.enum(['INPUT', 'PREPARING', 'CLI', 'RESULT', 'STOPPING', 'QUERY']);
-const PRE_EXECUTION_CODES = new Set([
-  'INVALID_ARGUMENT', 'INPUT_TOO_LARGE', 'INVALID_WORKSPACE', 'CONVERSATION_UNKNOWN',
-  'CONVERSATION_RECORD_INVALID', 'CONVERSATION_WORKSPACE_MISMATCH', 'SESSION_MISMATCH',
-  'WORKSPACE_BUSY', 'WORKSPACE_CHANGED', 'WORKSPACE_MISMATCH', 'MODEL_MISMATCH', 'EFFORT_MISMATCH',
-  'APPROVAL_MISMATCH', 'SANDBOX_MISMATCH', 'READONLY_GUARD_UNAVAILABLE', 'TOOLS_NOT_ISOLATED',
-  'MODEL_UNAVAILABLE', 'EFFORT_UNAVAILABLE', 'CONFIG_UNAVAILABLE', 'CODEX_NOT_FOUND',
-  'STATE_HARDLINK_UNAVAILABLE', 'STATE_DIR_UNAVAILABLE', 'WORKER_START_FAILED', 'JOB_UNAVAILABLE',
-  'TASK_NOT_FOUND', 'TOOL_NOT_FOUND'
+type ErrorRule = {
+  stage: z.infer<typeof FailureStageSchema>;
+  preExecution?: boolean;
+  noResume?: boolean;
+  nextAction?: string;
+};
+
+const inputError: ErrorRule = { stage: 'INPUT', preExecution: true };
+const preparingError: ErrorRule = { stage: 'PREPARING', preExecution: true };
+const isolationError: ErrorRule = { ...preparingError, nextAction: '检查 Codex 版本和实际沙箱配置，不要绕过隔离后重试。' };
+const approvalAction = '检查任务范围和本机审批策略，确认是否需要改用 codex_code。';
+const ERROR_RULES = new Map<string, ErrorRule>([
+  ['INVALID_ARGUMENT', inputError], ['INPUT_TOO_LARGE', inputError], ['INVALID_WORKSPACE', inputError],
+  ['CONVERSATION_UNKNOWN', inputError], ['CONVERSATION_RECORD_INVALID', inputError],
+  ['CONVERSATION_WORKSPACE_MISMATCH', inputError], ['MODEL_UNAVAILABLE', inputError], ['EFFORT_UNAVAILABLE', inputError],
+  ['CONFIG_UNAVAILABLE', preparingError], ['CODEX_NOT_FOUND', preparingError],
+  ['INVALID_CURSOR', preparingError], ['INVALID_CONFIG', preparingError], ['WORKER_BINDING_INVALID', preparingError],
+  ['STATE_UNAVAILABLE', { ...preparingError, nextAction: '检查状态目录权限与硬链接支持；如已有 taskId 请按原 ID 复查，勿盲目重复提交。' }],
+  ['STATE_HARDLINK_UNAVAILABLE', preparingError], ['STATE_DIR_UNAVAILABLE', preparingError],
+  ['LEASE_COORDINATION_BUSY', { stage: 'PREPARING' }],
+  ['WORKER_START_FAILED', preparingError], ['JOB_UNAVAILABLE', preparingError],
+  ['SESSION_MISMATCH', preparingError], ['WORKSPACE_MISMATCH', preparingError], ['WORKSPACE_CHANGED', preparingError],
+  ['MODEL_MISMATCH', preparingError], ['EFFORT_MISMATCH', preparingError],
+  ['WORKSPACE_BUSY', { ...preparingError, nextAction: '先查询或取消占用该目录的任务，再重新提交。' }],
+  ['APPROVAL_MISMATCH', { ...preparingError, nextAction: approvalAction }],
+  ['SANDBOX_MISMATCH', isolationError], ['READONLY_GUARD_UNAVAILABLE', isolationError], ['TOOLS_NOT_ISOLATED', isolationError],
+  ['TASK_NOT_FOUND', { stage: 'QUERY', preExecution: true, nextAction: '确认 taskId 或使用 view=tasks 按工作区找回任务。' }],
+  ['TOOL_NOT_FOUND', { stage: 'QUERY', preExecution: true }],
+  ['WORKSPACE_RECORD_INVALID', { stage: 'QUERY' }], ['TASK_RECORD_INVALID', { stage: 'QUERY' }],
+  ['CONVERSATION_MISMATCH', { stage: 'RESULT', noResume: true }], ['WORKER_INTERRUPTED', { stage: 'RESULT' }],
+  ['INVALID_PROTOCOL', { stage: 'RESULT' }], ['NO_RESULT', { stage: 'RESULT' }],
+  ['APP_SERVER_RPC', { stage: 'RESULT' }], ['APP_SERVER_IO', { stage: 'RESULT' }],
+  ['TURN_START_UNCONFIRMED', { stage: 'RESULT', nextAction: '无法确认本轮是否已执行。请核对原任务、会话和工作区，禁止重复提交。' }],
+  ['PROCESS_TERMINATION_UNCONFIRMED', { stage: 'STOPPING', nextAction: '保留目录占用，用原 taskId 继续查询，等待进程退出凭据。' }],
+  ['INTERRUPT_UNCONFIRMED', { stage: 'STOPPING', nextAction: '中断尚未确认，请按原 taskId 继续查询直到进程退出。' }],
+  ['STOPPING', { stage: 'STOPPING' }], ['CANCELLED', { stage: 'STOPPING' }], ['TIMEOUT', { stage: 'STOPPING' }],
+  ['PERMISSION_BLOCKED', { stage: 'CLI', noResume: true, nextAction: approvalAction }],
+  ['CLI_QUOTA_EXHAUSTED', { stage: 'CLI', nextAction: '等待额度恢复，或由 agy 接手。保留 conversationId 后再决定是否续接。' }],
+  ['RATE_LIMITED', { stage: 'CLI', nextAction: '等待临时限流恢复后再提交，避免重复创建任务。' }]
 ]);
+const PRE_EXECUTION_CODES = new Set([...ERROR_RULES].filter(([, rule]) => rule.preExecution).map(([code]) => code));
 
 const ActivitySchema = z.object({
   phase: PhaseSchema,
@@ -226,30 +258,20 @@ function phase(value: unknown, mode: unknown, status: z.infer<typeof PublicStatu
 }
 
 function failureStage(code: string | null, phaseName: z.infer<typeof PhaseSchema>, raw: unknown): z.infer<typeof FailureStageSchema> | null {
-  if (code === 'PROCESS_TERMINATION_UNCONFIRMED' || code === 'STOPPING' || code === 'CANCELLED'
-    || code === 'TIMEOUT' || (code && phaseName === 'STOPPING')) return 'STOPPING';
+  const stage = code ? ERROR_RULES.get(code)?.stage : undefined;
+  if (stage === 'STOPPING' || (code && phaseName === 'STOPPING')) return 'STOPPING';
   const existing = stringValue(raw);
-  const legacyCodex = existing === 'CODEX';
+  if (existing === 'CODEX') return 'CLI';
   if (existing === 'INPUT' || existing === 'PREPARING' || existing === 'CLI'
     || existing === 'RESULT' || existing === 'STOPPING' || existing === 'QUERY') return existing;
-  if (!code) return legacyCodex ? 'CLI' : null;
-  if (['INVALID_ARGUMENT', 'INPUT_TOO_LARGE', 'INVALID_WORKSPACE', 'CONVERSATION_UNKNOWN', 'MODEL_UNAVAILABLE', 'EFFORT_UNAVAILABLE'].includes(code)) return 'INPUT';
-  if (['WORKER_START_FAILED', 'JOB_UNAVAILABLE', 'CONFIG_UNAVAILABLE', 'CODEX_NOT_FOUND', 'STATE_HARDLINK_UNAVAILABLE', 'STATE_DIR_UNAVAILABLE'].includes(code)) return 'PREPARING';
-  if (['INVALID_PROTOCOL', 'NO_RESULT', 'APP_SERVER_RPC', 'APP_SERVER_IO', 'TURN_START_UNCONFIRMED'].includes(code)) return 'RESULT';
-  if (code === 'TASK_NOT_FOUND' || code.startsWith('TASK_') || code === 'TOOL_NOT_FOUND') return 'QUERY';
-  return 'CLI';
+  if (!code) return null;
+  return stage ?? (code.startsWith('TASK_') ? 'QUERY' : 'CLI');
 }
 
 function nextAction(code: string | null, canResume: boolean): string | null {
   if (!code) return null;
-  if (code === 'TURN_START_UNCONFIRMED') return '无法确认本轮是否已执行。请核对原任务、会话和工作区，禁止重复提交。';
-  if (code === 'PROCESS_TERMINATION_UNCONFIRMED') return '保留目录占用，用原 taskId 继续查询，等待进程退出凭据。';
-  if (code === 'WORKSPACE_BUSY') return '先查询或取消占用该目录的任务，再重新提交。';
-  if (code === 'READONLY_GUARD_UNAVAILABLE' || code === 'SANDBOX_MISMATCH' || code === 'TOOLS_NOT_ISOLATED') return '检查 Codex 版本和实际沙箱配置，不要绕过隔离后重试。';
-  if (code === 'PERMISSION_BLOCKED' || code === 'APPROVAL_MISMATCH') return '检查任务范围和本机审批策略，确认是否需要改用 codex_code。';
-  if (code === 'CLI_QUOTA_EXHAUSTED') return '等待额度恢复，或由 agy 接手。保留 conversationId 后再决定是否续接。';
-  if (code === 'RATE_LIMITED') return '等待临时限流恢复后再提交，避免重复创建任务。';
-  if (code === 'TASK_NOT_FOUND') return '确认 taskId 或使用 view=tasks 按工作区找回任务。';
+  const action = ERROR_RULES.get(code)?.nextAction;
+  if (action) return action;
   if (canResume) return '检查保留的文件和任务状态，确认进程已停止后可使用 conversationId 续接。';
   return '检查错误信息、工作区和 Codex 状态后再决定是否重新提交。';
 }
@@ -258,7 +280,7 @@ function resumeExample(value: Record<string, unknown>, status: z.infer<typeof Pu
   const conversationId = stringValue(value.conversationId);
   const workspaceDir = stringValue(value.workspaceDir);
   if (!conversationId || !workspaceDir || status === 'RUNNING' || status === 'SUCCESS') return null;
-  if (code === 'PERMISSION_BLOCKED' || (code && PRE_EXECUTION_CODES.has(code))) return null;
+  if (code && (PRE_EXECUTION_CODES.has(code) || ERROR_RULES.get(code)?.noResume)) return null;
   const readOnly = value.readOnly === true || value.mode === 'ask';
   const tool = readOnly ? 'codex_ask' : 'codex_code';
   const args = { workspace_dir: workspaceDir, conversation_id: conversationId,

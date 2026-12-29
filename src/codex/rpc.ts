@@ -3,6 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { deleteEnvKeys, envValue, windowsBaseEnv } from '../shared/env.js';
 import { clean, obj, redact, str, type Obj } from '../shared/sanitize.js';
 import type { Config } from '../types.js';
 
@@ -21,8 +22,10 @@ function executable(candidate: string): string | undefined {
 export function findCodex(config: Config): string {
   if (config.codexPath && !executable(config.codexPath))
     throw new CodexError('CODEX_NOT_FOUND', '配置的 codexPath 不存在，请指定 Codex 可执行文件的绝对路径。');
-  const paths = (process.env.PATH ?? '').split(path.delimiter).map(p => p.replace(/^"|"$/g, ''));
-  if (win && process.env.APPDATA) paths.push(path.join(process.env.APPDATA, 'npm'));
+  const searchPath = win ? envValue(process.env, 'PATH') : process.env.PATH;
+  const paths = (searchPath ?? '').split(path.delimiter).map(p => p.replace(/^"|"$/g, ''));
+  const appData = win && envValue(process.env, 'APPDATA');
+  if (appData) paths.push(path.join(appData, 'npm'));
   if (config.codexPath && (!win || !/\.(cmd|ps1)$/i.test(config.codexPath))) return config.codexPath;
   for (const dir of (config.codexPath ? [path.dirname(config.codexPath)] : paths)) {
     if (!path.isAbsolute(dir)) continue;
@@ -67,14 +70,12 @@ export class Rpc {
     for (const name of ['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2', 'mcp_connection_sharing']) {
       args.push('-c', 'features.' + name + '=false');
     }
-    const env = { ...process.env };
-    for (const key of ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_MCP_PARENT_PID', 'CODEX_MCP_PARENT_BINDING',
-      'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE']) delete env[key];
+    const env = win ? windowsBaseEnv(process.env) : { ...process.env };
+    deleteEnvKeys(env, ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_MCP_PARENT_PID', 'CODEX_MCP_PARENT_BINDING',
+      'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE', 'CODEX_FOR_AGY_CHILD'], win);
     // 独立 CLI 没有桌面端的进程代理，使用它自带的原生沙箱启动器。
     if (win && !this.bin.toLowerCase().includes('\\windowsapps\\')) {
-      delete env.CODEX_WINDOWS_REGISTERED_CORE;
-      delete env.CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY;
-      delete env.CODEX_APP_RUNTIME_CLI_PATH;
+      deleteEnvKeys(env, ['CODEX_WINDOWS_REGISTERED_CORE', 'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY', 'CODEX_APP_RUNTIME_CLI_PATH']);
     }
     env.CODEX_FOR_AGY_CHILD = '1';
     this.child = spawn(js ? process.execPath : this.bin, js ? [this.bin, ...args] : args, {

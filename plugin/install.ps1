@@ -91,5 +91,5 @@ if ($DryRun) {
 if ($DryRun) {
   Write-Host "`n（DryRun：以上命令未执行）"
 } else {
-  Write-Host "`n安装完成。请打开新会话，确认 /codex 技能和 MCP 服务各出现一次。"
+  Write-Host "`n安装完成。请打开新会话，确认 /codex、/codex-完美协作 技能和 MCP 服务各出现一次。"
 }

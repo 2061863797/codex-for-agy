@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { queryCodex } from './codex/index.js';
+import { windowsBaseEnv } from './shared/env.js';
 import { clean, obj } from './shared/sanitize.js';
 import { absolutePath, resolveConfigPath } from './config.js';
 import { powershellPath } from './tasks/identity.js';
@@ -85,13 +86,14 @@ function probeStateDir(stateDir: string, platform: NodeJS.Platform): Record<stri
   }
 }
 
-function checkPowerShell(platform: NodeJS.Platform, languageMode?: () => string): Record<string, unknown> {
+function checkPowerShell(platform: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env, languageMode?: () => string): Record<string, unknown> {
   if (platform !== 'win32') {
     return { ok: true, skipped: true, reason: '仅 Windows 的 Job 监护需要 PowerShell FullLanguage' };
   }
   try {
     const mode = (languageMode ?? (() => execFileSync(powershellPath, ['-NoProfile', '-NonInteractive', '-Command',
-      '$ExecutionContext.SessionState.LanguageMode'], { encoding: 'utf8', timeout: 10_000, windowsHide: true })))().trim();
+      "$PSModuleAutoLoadingPreference='None';$ExecutionContext.SessionState.LanguageMode"],
+      { encoding: 'utf8', timeout: 10_000, windowsHide: true, env: windowsBaseEnv(env) })))().trim();
     if (mode === 'FullLanguage') {
       return { ok: true, path: powershellPath, languageMode: mode };
     }
@@ -118,7 +120,7 @@ export async function runDoctor(config: Config, options: DoctorOptions = {}): Pr
     defaultAutoApprove: config.defaultAutoApprove
   };
   const stateDirCheck = probeStateDir(config.stateDir, platform);
-  const powershell = checkPowerShell(platform, options.languageMode);
+  const powershell = checkPowerShell(platform, options.env, options.languageMode);
 
   const account = obj(codexReport.data);
   const needsLogin = account.authenticated === false && account.requiresOpenaiAuth !== false;

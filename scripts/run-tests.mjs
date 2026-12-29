@@ -13,7 +13,7 @@ if (!files.length) throw new Error('未找到测试文件');
 
 const result = spawnSync(
   process.execPath,
-  ['--import', 'tsx', '--test', '--test-concurrency=1', ...files, ...process.argv.slice(2)],
+  ['--import', 'tsx', '--test', '--test-concurrency=1', ...process.argv.slice(2), ...files],
   { stdio: 'inherit', cwd: root, windowsHide: true }
 );
 if (result.error) throw result.error;
