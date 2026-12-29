@@ -1,3 +1,13 @@
+<p align="center">
+  <a href="https://huiyan.space/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/huiyan-card-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/huiyan-card-light.svg" />
+      <img alt="AI 订阅与商城（huiyan.space）" src="assets/huiyan-card-light.svg" width="100%" />
+    </picture>
+  </a>
+</p>
+
 # Codex for agy
 
 让 Antigravity（CLI 与桌面应用）通过原生插件调用本机 Codex CLI 执行只读分析、代码复核和授权编码。任务在独立后台进程中运行，连接断开后仍可用 `taskId` 找回、查询进度、取消或基于原会话继续对话。**暂不兼容 Antigravity 独立 IDE。**
@@ -433,6 +443,6 @@ MCP 客户端仍应使用 `codex_status` 读取最终结果。客户端提供 pr
 
 ## 参考与许可
 
-参考 [antigravity-mcp](https://github.com/2061863797/antigravity-mcp)、[OpenAI 官方跨代理插件](https://github.com/openai/codex-plugin-cc)、[Codex App Server 协议](https://learn.chatgpt.com/docs/app-server)和 [Antigravity 插件规范](https://antigravity.google/docs/build-plugins/)。
+参考 [agy-for-codex](https://github.com/2061863797/agy-for-codex)、[OpenAI 官方跨代理插件](https://github.com/openai/codex-plugin-cc)、[Codex App Server 协议](https://learn.chatgpt.com/docs/app-server)和 [Antigravity 插件规范](https://antigravity.google/docs/build-plugins/)。
 
 本项目采用 [MIT](LICENSE) 许可，第三方依赖声明见 [NOTICE](NOTICE)。
