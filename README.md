@@ -2,7 +2,7 @@
 
 让 Antigravity（CLI 与桌面应用）通过原生插件调用本机 Codex CLI 执行只读分析、代码复核和授权编码。任务在独立后台进程中运行，连接断开后仍可用 `taskId` 找回、查询进度、取消或基于原会话继续对话。**暂不兼容 Antigravity 独立 IDE。**
 
-**1.0.0 · Antigravity 原生插件（内置本地 stdio MCP） · 结果协议 `schemaVersion: 1`**
+**1.1.0 · Antigravity 原生插件（内置本地 stdio MCP） · 结果协议 `schemaVersion: 3`**
 
 [快速开始](#快速开始) · [插件使用说明](plugin/README.md) · [使用示例](#使用示例) · [参数说明](#参数) · [配置模型与推理强度](#配置) · [安全与运行边界](#安全与运行边界) · [常见问题](#常见问题) · [更新与卸载](#更新与卸载)
 
@@ -26,7 +26,7 @@
 ### 1. 准备环境
 
 - **Node.js 20 或更高版本**。
-- **Codex CLI**（已安装并完成登录）。
+- **Codex CLI** 已安装，按当前供应商要求完成认证。
 - **Antigravity CLI 或桌面应用**（暂不兼容 Antigravity 独立 IDE）。
 - 开发与验证基线：Windows + Node.js 24.22.1 + Codex CLI 0.180.0。
 
@@ -40,7 +40,7 @@ codex login status
 
 ### 2. 安装原生插件
 
-使用发布包 `codex-for-agy-plugin-1.0.0.zip`（已内置全部运行依赖），解压到长期保留的目录后，进入含 `plugin.json` 和 `dist` 的根目录执行。
+使用发布包 `codex-for-agy-plugin-1.1.0.zip`（已内置全部运行依赖），解压到长期保留的目录后，进入含 `plugin.json` 和 `dist` 的根目录执行。
 
 #### 一键安装（Windows PowerShell）
 
@@ -87,7 +87,7 @@ node dist/index.js --doctor
 
 | 检查项 / 字段 | 说明 |
 | --- | --- |
-| `codexPath` / `version` / `authenticated` | 核对找到的 Codex 可执行路径、CLI 版本及本机登录认证状态 |
+| `codexPath` / `version` / `authenticated` / `requiresOpenaiAuth` | 核对 Codex 路径、版本、认证状态和认证要求。供应商明确返回 `requiresOpenaiAuth: false` 时，未登录也可通过自检 |
 | `accountReadError` | 与 `authenticated: true` 同时出现时，表示 `getAuthStatus` 已确认本机认证方法，但当前 App Server `account/read` 路由暂时失败，不可将该字段解读为额度或账户详情已读取成功 |
 | `config` | 显示实际生效的配置文件路径、`exists`、`defaultModel`、`defaultEffort` 与 `defaultAutoApprove`；模型或强度为 `null` 表示未固定，交由 Codex 默认选择 |
 | `stateDirCheck` | 向上定位状态目录所在卷并实测读写与原子硬链接，拦截 Windows UNC 网络路径；失败常见错误码为 `STATE_HARDLINK_UNAVAILABLE` 或 `STATE_DIR_UNAVAILABLE` |
@@ -152,20 +152,24 @@ npm run package:plugin
 }
 ```
 
-MCP 客户端不会收到被动推送唤醒，需由调用方分段轮询。`wait_for` 控制何时提前返回：
+MCP 客户端仍应使用 `codex_status` 读取最终结果。客户端提供 progress token 时，服务会发送阶段变化和受限心跳通知，通知只作提示，不能替代任务查询。`wait_for` 控制何时提前返回：
 
 | 值 | 提前返回条件 | 适用场景 |
 | --- | --- | --- |
-| `terminal` | 任务到达终态（`SUCCESS` / `FAILED` / `CANCELLED` / `TIMEOUT`）或发生错误 | 等待完成；单次 `wait_ms` 上限 `60000`（60 秒），通常设 `50000` |
+| `terminal` | 任务到达终态（`SUCCESS` / `ERROR` / `CANCELLED` / `TIMEOUT`）或发生错误 | 等待完成；单次 `wait_ms` 上限 `60000`（60 秒），通常设 `50000` |
 | `progress` | 终态或阶段发生变化，或新增文件修改数 ≥ 10、新增执行命令数 ≥ 5 | 观察粗粒度进展 |
 | `revision` | 配合 `after_revision` 使用，任务状态版本 `revision` 发生任意变化即返回 | 逐次状态变化监听 |
 
 - `view: "summary"` 仅返回状态、阶段、进度计数与耗时，**不**标记任务已领取，也不返回 `response` / `partialResponse`。
-- 当摘要显示任务已结束，再以 `view: "full"`（或省略 `view`，默认即 `full`）查询原 `task_id` 领取完整结果；领取成功后会写入 `.collected` 标记。
+- 当摘要显示任务已结束，再以 `view: "full"`（或省略 `view`）查询原 `task_id` 领取完整结果。按 ID 查询完整终态或取消时返回终态，服务会写入 `.collected` 标记。历史保留期内仍可按 ID 重读。
 
 ### 断线或首包丢失后找回任务
 
-若同步调用时客户端超时断开，或尚未拿到 `taskId` 就丢失连接，使用工作区路径找回当前活动及尚未领取的结果：
+首次提交即使同步返回终态，也会在历史保留期内留在未领取列表中，方便首包丢失时找回。已收到完整结果时无需重跑。要从列表移除该任务，按原 `task_id` 读取完整终态即可。
+
+工作区登记完成后，任务才算已接单。登记失败时服务会回收本次创建的初始记录。若文件仍被占用，服务会在后续提交时重试清理，未接单的初始记录不会出现在找回列表中。
+
+还没拿到 `taskId` 就断线时，用原工作区路径列出活动和未领取的任务。列表只含任务摘要，无法唯一匹配时请先核对，避免重复提交。
 
 ```json
 {
@@ -203,7 +207,7 @@ MCP 客户端不会收到被动推送唤醒，需由调用方分段轮询。`wai
 }
 ```
 
-旧任务结束且工作区释放后，可在**同一工作区**使用原 `conversationId` 作为 `conversation_id` 续接。仅允许本服务登记过的会话；续接只继承模型和推理强度，审批与只读权限每轮重新设置（如需只读复核，改调 `codex_ask`）。
+旧任务结束且工作区释放后，可在**同一工作区**使用原 `conversationId` 作为 `conversation_id` 续接。仅允许本服务登记过的会话。续接只继承模型和推理强度，本轮续接成功后才更新这两项设置。审批与只读权限每轮重新设置（如需只读复核，改调 `codex_ask`）。
 
 ### 查询可用模型与推理强度
 
@@ -227,7 +231,7 @@ MCP 客户端不会收到被动推送唤醒，需由调用方分段轮询。`wai
 }
 ```
 
-按本机 Codex 账户返回额度信息（`rateLimits` 与 `rateLimitsByLimitId`）。单次 HTTP 429、`RATE_LIMITED` 或 `QUOTA_UNKNOWN` 不等于额度耗尽；只有明确返回 `CLI_QUOTA_EXHAUSTED` 时才表示额度用完，由用户决定改由 agy 接手或等待恢复后用原会话续接。
+按本机 Codex 账户返回标准化额度信息。结果使用 `groups` 和 `buckets`，每个 bucket 提供 `remaining_fraction`、窗口和重置时间。单次 HTTP 429、`RATE_LIMITED` 或 `QUOTA_UNKNOWN` 不等于额度耗尽；只有明确返回 `CLI_QUOTA_EXHAUSTED` 时才表示额度用完，由用户决定改由 agy 接手或等待恢复后用原会话续接。
 
 ## 参数
 
@@ -248,7 +252,7 @@ MCP 客户端不会收到被动推送唤醒，需由调用方分段轮询。`wai
 | `execution_timeout_minutes` | 不限制 | 限制任务总执行时长（> 0 且 ≤ 1440 分钟）；到期请求中断并保留已有改动 |
 | `debug_log` | `false` | 开启经过脱敏的阶段诊断日志（写往状态目录下的 `<taskId>.log`，不含提示词与正文） |
 
-**同步还是异步？** 只等待单个结果时优先用同步并设置小于客户端超时的 `timeout_minutes`（未知超时上限时建议 `1` 分钟）；需要并行处理其他本地工作或预期耗时很长时用 `async_mode: true`。
+**默认同步等待。** 将 `timeout_minutes` 设为小于客户端超时的值（未知时建议 `1` 分钟）。即使预计耗时很长，也可以在同步等待到期后按原 ID 继续查询。仅在用户明确要求异步或确有其他工作可并行时传 `async_mode: true`，并省略 `timeout_minutes`。
 
 ### `codex_status` 合法参数组合
 
@@ -316,20 +320,28 @@ MCP 客户端不会收到被动推送唤醒，需由调用方分段轮询。`wai
 
 ## 结果与进度
 
-- 所有工具统一返回 `schemaVersion: 1`，且 `structuredContent` 与文本块 `content[0].text` JSON 严格一致。
-- 任务共有五种状态：`RUNNING`、`SUCCESS`、`FAILED`、`CANCELLED`、`TIMEOUT`。
-- 运行中与非成功终态会在 `partialResponse` 中保留最近最多 8,000 字符的阶段性输出（`summary` 视图省略正文和部分输出）；`SUCCESS` 时完整答案在 `response` 中，且会清除 `partialResponse`。
-- 进度包含 `phase`、`progress`（`files` 修改计数与 `commands` 执行计数）、`elapsedSeconds` 与递增版本 `revision`。
+- 所有工具使用 `schemaVersion: 3`。任务工具直接返回完整 `TaskResult`，`codex_status` 返回 `{ schemaVersion, kind, data }` 封装。`structuredContent` 与文本块 `content[0].text` 始终是同一份 JSON。
+- 任务共有五种公开状态：`RUNNING`、`SUCCESS`、`ERROR`、`CANCELLED`、`TIMEOUT`。旧任务记录中的 `FAILED` 会在读取时映射为 `ERROR`，原始值保存在 `executionStatus`。`failureStage` 使用 `INPUT`、`PREPARING`、`CLI`、`RESULT`、`STOPPING`、`QUERY`，1.0.x 记录中的 `CODEX` 阶段会兼容归一为 `CLI`。
+- 运行中与非成功终态会在 `partialResponse` 中保留最近最多 8,000 字符的阶段性输出。`SUCCESS` 时完整答案在 `response` 中，且会清除 `partialResponse`。同一消息以 `item/completed` 给出的非空白 `final_answer` 为准，允许正式答案短于草稿。轮次快照可以补回缺失的答案或已确认更新的消息。失败时保留最新可确认消息的完整片段，较短的过程说明或旧快照不会截断已收到的内容。
+- 结果包含 `failureStage`、`errorMessage`、`nextAction`、`exitReason` 和可续接时的 `resumeExample`。安全失败、工作区冲突和退出未确认场景不会生成续接示例。
+- 进度包含 `currentPhase`、`progress`、`progressRevision`、`lastActivity`、`recentTools`、`latestText`、`elapsedSeconds` 与递增版本 `revision`。最近保留 5 条工具记录、4,000 字符的输出末尾和最多 512 字符的命令摘要。`progress.responseChars` 在成功时按完整回答计数。使用 `revision` 等待状态变化，使用 `progressRevision` 判断是否有新的执行进度。
+- `toolCalls` 记录工具尝试次数。`filesRead` 统计成功的文件读取动作，排除目录列举和搜索。`filesChanged` 统计工具确认完成的文件修改条目。`commandsRun` 统计完成或已返回退出码的命令，排除被拒绝的命令。轮次快照中有明确 ID 和终态的工具按 ID 补记一次。只有完成事件的工具直接显示为 `DONE`，终态仍未确认的工具保留 `success: null`。计数依赖上游事件，验收时仍需检查实际差异。
+- 结果还提供 CLI 兼容字段 `cliMode`、`cliStatus`、`cliPermissionMode`、`cliError`、`stderrTail`、`usageScope`、`activeTool`、`activeFile`、`recentCommand`、`upstreamDurationSeconds` 和 `partialOutputPath`。缺少上游值时使用 `null` 或 `unknown`。
+- 收到有效的 `turn/start` 回执，或在已核验线程上观察到唯一的 `turn/started` 事件时，`executionStarted` 为 `true`。回执挂起时仍保存进度。发送中断或采纳完成结果前，服务会核对启动回执或本次用户消息的 `clientId`。关闭管道时收到的拒单或冲突回执仍然有效。无法确认归属时会撤回候选进度，返回 `TURN_START_UNCONFIRMED`，不登记新会话。此时 `false` 只表示未确认执行，核对原任务和文件前禁止重复提交。
+- 等待进程退出凭据时返回 `RUNNING`、`STOPPING` 和 `managedProcess: "UNKNOWN"`，请继续查询原任务。确认退出后 `revision` 会递增。历史任务的时间字段超出协议可表示的范围时返回 `null`，正文仍可读取。
+- 设置了执行期限时，`deadlineAt` 返回对应的 UTC 时间。期限前收到有效取消请求按 `CANCELLED` 处理，到期后才收到的请求按 `TIMEOUT` 处理。二者的 `executionStatus` 与最终状态一致。
+- `codex_status` 的 `view: "summary"` 返回 `summary: true` 和最小进度摘要。等待未产生新版本时会返回 `unchanged: true`。
 - `codex_ask` 在可用 Git 仓库中会尽力对比任务前后的文件 SHA-256 快照（`--no-optional-locks`），在结果中附带 `workspaceChanged` 和最多 20 项的 `workspaceChangeSummary`（包含 `HEAD`、暂存区和脏/未跟踪文件内容变化，上限 2,000 条状态或 64 MiB）。若省略这些字段，代表快照未完整获取，不能推断“未发生变化”或确认由谁修改。
 
 ## 安全与运行边界
 
 - **工作区安全禁区**：严禁对磁盘/系统根目录（如 `C:\`、`/`）、用户主目录本身（子目录可用）、Windows 系统目录（`Windows`、`Program Files`、`Program Files (x86)`）以及 POSIX 系统目录（`/etc`、`/usr`、`/bin`、`/sbin`、`/lib`、`/var`、`/System`、`/Library`、`/private` 及其子目录，包括其内的系统临时目录）提交任务；基于真实物理路径校验，符号链接和 junction 无法绕过，拦截时返回 `INVALID_WORKSPACE`。
 - **同目录互斥**：共享同一 `stateDir` 下，相同或存在父子关系的工作区不能并行运行任务（提交会报 `WORKSPACE_BUSY`）。该限制不约束其他外部编辑器、父代理或不同 `stateDir`。
+- **编码沙箱** 在启动每轮任务前核对实际工作区、禁用网络以及排除 `TMPDIR` 和 `/tmp` 额外写入权限的设置。`workspaceWrite` 已包含当前工作区，[额外写入目录](https://developers.openai.com/codex/config-reference/) `writableRoots` 可以是空数组。缺少该字段、包含相对路径、目录无法核验或指向工作区以外时，返回 `SANDBOX_MISMATCH`。实际工作目录不匹配时返回 `WORKSPACE_MISMATCH`。
 - **防递归与工具隔离**：受托 Codex 子进程注入 `CODEX_FOR_AGY_CHILD=1`，剥离父会话环境变量，启动参数强制禁用 `apps`、`plugins`、`hooks`、`multi_agent`、`multi_agent_v2`、`mcp_connection_sharing`，先通过 `config/read` 逐项禁用已有 `mcp_servers`，启动/续接会话后通过 `mcpServerStatus/list` 二次核对无外部工具暴露，并逐项校验实际生效的 `cwd`、`sandbox`、`approvalPolicy`、`approvalsReviewer`、`model` 和 `reasoningEffort`。
 - **不代答交互请求**：Codex App Server 发出的权限提升、命令/文件人工审批或 MCP elicitation 交互请求，均在桥接层自动拒绝并中止当前轮次（返回 `PERMISSION_BLOCKED`）。
 - **独立后台与 Windows 进程树保证**：MCP 前端断开只退出界面桥接，已登记的 worker（`detached: true`）继续执行直至结束；Windows 下通过独立的 Win32 Job Object 守护进程（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）与进程创建时间验证防止 PID 复用误判，仅在确认整个进程树退出并写出 `.stopped` 凭据后才公开终态并释放目录互斥。系统重启或宿主机强杀后不承诺继续运行。
-- **日志与凭据保护**：错误消息经正则表达式掩码 `Bearer`、密钥、Token 及 `sk-*` 前缀；`debug_log: true` 默认关闭，开启时单文件上限约 5 MiB，仅记录时间戳、状态、阶段、进度计数与 `errorCode`，绝不落盘原始提示词、命令和回答正文（注意状态 JSON 与 Codex 自身会话历史仍可能包含项目内容）。
+- **日志与凭据保护** 对错误消息中的 `Authorization: Bearer`、`Authorization: Basic`、常见密钥和令牌做脱敏。查询旧任务时也会过滤错误消息，磁盘上的旧文件保持原样。诊断日志默认关闭，开启 `debug_log: true` 时单文件上限约 5 MiB，仅记录时间戳、状态、阶段、进度计数与 `errorCode`。任务状态 JSON 与 Codex 自身会话历史仍可能包含项目内容。
 - **不提供的功能**：HTTP/SSE 远程传输、自动创建工作区副本/回滚文件、自动重试/换模型/降级推理强度、主动推送任务完成通知、运行中代用户回答交互审批。
 
 ## 数据存放位置
@@ -340,21 +352,26 @@ MCP 客户端不会收到被动推送唤醒，需由调用方分段轮询。`wai
 - **主要记录**：
   - `task_<uuid>.json`、`task_<uuid>.workspace`：任务元数据、终态结果与工作区绑定。
   - `task_<uuid>.collected`、`task_<uuid>.stopped`、`task_<uuid>.cancel`、`task_<uuid>.log`：领取标记、Windows 进程树退出凭据、取消请求与可选脱敏日志。
+  - `task_<uuid>.pruning` 保存清理时核对身份所需的任务 ID、随机标识和工作区路径。其余文件清理完成后，服务最后移除这份凭据。
+  - `task_<uuid>.recovered` 仅在进程退出且缺少完整终态时创建，按原任务身份和版本固定恢复结果。结束时间优先采用 Windows 退出凭据的写入时间，缺少凭据时采用首次确认退出的时间。原始任务正文保持不变。
   - `session-<sha256>.json`：按会话 ID 哈希索引的会话与工作区绑定记录。
-- **自动清理策略**：每次提交新任务通过工作区占用检查后，自动清理超出上限的已确认终态历史任务，**保留最近 100 条**；运行中任务、Windows 下未确认退出（缺少 `.stopped`）的任务、损坏的任务记录（保留现场）以及会话记录均不会被清理。
+- **自动清理策略** 每次提交通过工作区占用检查后，服务会清理超出最近 **100 条** 的已确认终态任务。若遇到文件占用，服务继续处理其他过期任务，下次提交时重新核验身份和退出状态，再完成上次中断的清理。运行中、未确认退出或身份不符的任务以及会话记录均保留。
+- **旧版兼容** Windows 上若旧版只留下同一任务的一对独立 `.armed` 和 `.stopped` 文件，且两者的有效标识一致、没有启动或停止中的迹象，服务会保留并跳过这对文件。若旧版清理中断后仍有完整任务正文，只有能核对退出凭据的任务才参与正常历史清理。
 
 ## 常见问题
 
 | 现象 / 错误码 | 原因与处理 |
 | --- | --- |
 | `CODEX_NOT_FOUND` | 本机未安装 Codex CLI，或找不到可执行入口；安装后确认 `codex --version`，或在配置中设 `codexPath` / 环境变量 `CODEX_FOR_AGY_CODEX_PATH` 为 `codex.exe` 或官方 `codex.js` 绝对路径 |
+| `AUTH_REQUIRED` | 自检未找到所需认证，退出码为 `1`。按当前供应商要求完成认证后运行 `codex login status` 并重新自检 |
 | `INVALID_CONFIG` | 检查配置文件 JSON 语法、多余未知字段，或检查 `stateDir`、`codexPath`、`CODEX_FOR_AGY_CONFIG` 是否为绝对路径；恢复默认值请删除字段而非填 `null` |
 | `INVALID_WORKSPACE` | 工作区指向了磁盘根、用户主目录本身或系统目录；请改传具体项目子目录 |
 | `WORKSPACE_BUSY` | 当前目录或其父子目录仍有活动或停止未确认的任务；先按返回的 `taskId`（或 `view: "tasks"`）查询并等待结束或取消 |
+| `TURN_START_UNCONFIRMED` | 启动回执丢失且无法唯一确认本轮。检查原任务、会话和工作区，不要自动重新提交或续接 |
 | `PROCESS_TERMINATION_UNCONFIRMED` | 尚未收到 Windows Job 进程树退出凭据（`.stopped`）；继续用原 `task_id` 查询或等待，勿手工杀 PID 或强删锁文件 |
 | `STATE_HARDLINK_UNAVAILABLE` / `STATE_DIR_UNAVAILABLE` | 状态目录位于不支持原子硬链接的盘符、网络共享（Windows UNC）、或路径为符号链接/无写入权限；将 `stateDir` 指向本机 NTFS 等可写文件系统 |
 | `POWERSHELL_CONSTRAINED` / `POWERSHELL_UNAVAILABLE` | Windows PowerShell 受 AppLocker/WDAC 策略限制未运行在 `FullLanguage` 模式，导致无法启动 Job 进程树监护，需由管理员调整策略 |
-| `TASK_RECORD_INVALID` / `WORKSPACE_RECORD_INVALID` | 某条历史记录文件损坏；服务会保留现场并阻断该重叠目录的新任务，不影响其他独立工作区，需人工核对对应任务文件 |
+| `TASK_RECORD_INVALID` / `WORKSPACE_RECORD_INVALID` | 目录登记损坏或缺失时，服务按完整任务记录检查占用，保留原件。仅剩一份损坏的孤立登记时跳过该记录。若仍有任务痕迹且无法核验所属目录，服务暂停新提交，请按报错中的任务 ID 核对文件 |
 | `TOOLS_NOT_ISOLATED` / `READONLY_GUARD_UNAVAILABLE` / `SANDBOX_MISMATCH` / `APPROVAL_MISMATCH` | Codex 实际线程的插件/MCP 隔离、只读/可写沙箱或审批策略与预期不一致；请保留原任务，核对本机 Codex CLI 版本与组织策略，勿试图绕过沙箱重试 |
 | `MODEL_UNAVAILABLE` / `EFFORT_UNAVAILABLE` / `MODEL_MISMATCH` / `EFFORT_MISMATCH` | 指定的模型或推理强度不被当前 Codex 账户支持，先调用 `codex_status({"view":"models"})` 核对可用值 |
 | `PERMISSION_BLOCKED` | Codex 在运行中触发了越权操作或交互式审批弹窗，桥接层已拒绝并中止本轮；查看 `partialResponse` 与工作区现状后缩小或调整授权范围重新提交 |

@@ -1,18 +1,20 @@
-# Codex for agy 插件 1.0.0
+# Codex for agy 插件 1.1.0
 
 本插件适用于 **Antigravity CLI 与桌面应用**（**暂不兼容 Antigravity 独立 IDE**），将指定任务安全委派给本机 Codex CLI 执行。解压 ZIP 即可安装，包内已自带服务代码与全部生产依赖，无需保留源码仓库或执行 `npm install`。
 
 - **4 个内置工具**：`codex_ask`（只读分析/复核）、`codex_code`（工作区授权编码）、`codex_status`（进度、结果、模型、额度与找回任务）、`codex_cancel_task`（取消并核验终态）。
 - **协作资产**：`/codex` 技能（`skills/codex/SKILL.md`）与 `codex-delegation.md` 常驻规则，约定授权边界、分工、找回、续接和验收规范。
 - **详细参数与排错参考**：完整工具协议、JSON 示例与错误码说明见随包附带的 [USAGE.md](USAGE.md)。
+- **结果协议** 所有工具使用 `schemaVersion: 3`。`codex_status` 使用 `{ schemaVersion, kind, data }` 封装。读取旧任务时会把 `FAILED` 映射为 `ERROR`，把 `CODEX` 失败阶段映射为 `CLI`，保留原始记录。
+- **判断任务状态** 启动回执挂起时仍会记录进度。服务核对启动回执或本次用户消息标识后才发送中断或采纳完成结果。出现 `TURN_START_UNCONFIRMED` 时，即使 `executionStarted` 为 `false`，也请先核查原任务和工作区，避免重复执行。进程退出待确认时继续查询原任务。执行超时后，`status` 和 `executionStatus` 均为 `TIMEOUT`。
 
 > 全局安装与项目级安装（`.agents/plugins/codex-for-agy/`）请二选一，避免重复加载导致工具冲突。
 
 ## 安装前准备
 
 1. 安装 **Node.js 20 或更高版本**，确认 `node --version` 正常输出，且图形客户端启动时也能从 `PATH` 找到 `node.exe`。
-2. 安装并登录 **Codex CLI**，确认 `codex --version` 与 `codex login status` 正常。
-3. 把 `codex-for-agy-plugin-1.0.0.zip` 解压到本地目录（确认目录内直接包含 `plugin.json`、`install.ps1` 与 `dist/`）。
+2. 安装 **Codex CLI**，确认 `codex --version` 正常。需要登录时，用 `codex login status` 核对认证状态。
+3. 把 `codex-for-agy-plugin-1.1.0.zip` 解压到本地目录（确认目录内直接包含 `plugin.json`、`install.ps1` 与 `dist/`）。
 
 ## 一键安装（推荐）
 
@@ -55,7 +57,7 @@ node dist/index.js --doctor
 ```
 
 自检会一次性验证：
-- **Codex**：可执行文件路径、版本及登录状态；
+- **Codex** 检查可执行文件路径、版本及登录状态。缺少所需认证时返回 `AUTH_REQUIRED` 并以退出码 `1` 结束。供应商明确返回 `requiresOpenaiAuth: false` 时可免登录。
 - **配置 (`config`)**：配置文件路径、是否存在、`defaultModel`、`defaultEffort`、`defaultAutoApprove`；
 - **状态目录 (`stateDirCheck`)**：实测原子硬链接可用性（Windows 拒绝 UNC 网络路径）；
 - **PowerShell (`powershell`)**：Windows 下核对是否运行在 `FullLanguage` 语言模式。
@@ -71,7 +73,7 @@ node dist/index.js --doctor
 3. **本机配置文件**：`defaultModel` 和 `defaultEffort`；
 4. **本机 Codex 默认**：以上均未设时省略。
 
-显式指定或配置了账户不支持的模型/推理强度时，任务会直接报错，不会静默替换或降级。**权限选项（只读与自动审批）每轮独立重算，不随会话继承。**
+显式指定或配置了账户不支持的模型或推理强度时，任务会直接报错。续接成功后才更新会话中保存的模型和推理强度。**权限选项（只读与自动审批）每轮独立重算，不随会话继承。**
 
 ### 配置全局默认值
 
@@ -99,16 +101,18 @@ node dist/index.js --doctor
 > 让 Codex 只读查看当前工作区的 README，引用第一行作为依据。
 
 - **只读任务（`codex_ask`）**：强制只读沙箱，禁止写入文件、禁用网络，并在可用 Git 仓库内对比任务前后的文件快照。
-- **编码任务（`codex_code`）**：限定在目标工作区写入沙箱，默认采用 Codex 原生自动审批（可通过参数 `"auto_approve": false` 或配置 `"defaultAutoApprove": false` 遵守本机审批策略，插件不会代答人工交互确认）。
+- **编码任务（`codex_code`）** 在开始前核验工作区写入沙箱已禁网并排除额外临时目录写入权限。默认采用 Codex 原生自动审批，可通过参数 `"auto_approve": false` 或配置 `"defaultAutoApprove": false` 遵守本机审批策略。插件不会代答人工交互确认。
 - **工作区安全限制**：禁止对磁盘根目录、用户主目录本身（子目录可用）以及 Windows/POSIX 系统目录执行任务。
 - **结果验收**：无论成功、失败、取消还是超时，都可能保留工作区文件状态；差异检查与运行测试始终由 agy 负责验收。
 
 ## 等待超时与断线找回
 
-- 默认同步等待 45 秒；若客户端单次工具调用超时较短，可在调用时传入小于上限的 `timeout_minutes`（未知时用 `1`），或传 `async_mode: true` 直接转后台执行。超时仅返回 `RUNNING` 与 `taskId`，后台任务不会停止（仅 `execution_timeout_minutes` 会限制任务总执行时长）。
+- 默认同步等待 45 秒。可将 `timeout_minutes` 设为小于客户端超时的值（未知时用 `1` 分钟）。等待到期返回 `RUNNING` 与 `taskId`，任务继续执行。只有 `execution_timeout_minutes` 会限制任务总执行时长。
+- 仅在用户明确要求异步或确有其他工作可并行时传 `async_mode: true` 并省略 `timeout_minutes`。单纯耗时长仍按同步流程处理。
 - 收到 `RUNNING` 后，使用原 `taskId` 调用 `codex_status` 传 `wait_for: "terminal"`、`wait_ms: 50000`、`view: "summary"` 等待结束，看到终态后再用 `view: "full"` 领取完整结果。
-- 断线重连或丢了首次返回的 `taskId` 时，调用 `codex_status` 传 `view: "tasks"` 和原 `workspace_dir` 找回活动及未领取结果；不要直接重复提交。
-- 任务状态和会话记录保存在插件目录之外（已完成且确认退出的任务自动保留最近 **100** 条；运行中、未确认退出与损坏记录不会清理），升级或重装插件均不会丢失。
+- 首次响应丢失时，用 `codex_status` 传 `view: "tasks"` 和原 `workspace_dir` 找回活动和未领取的任务。同步完成的任务也保留在列表中，按 ID 读取完整终态或取消时返回终态才标记已领取。不要重复提交。
+- 任务状态和会话记录保存在插件目录之外。已完成且确认退出的任务自动保留最近 **100** 条。文件占用导致清理中断时，后续提交会重新核验并重试。请保留 `.pruning` 等状态文件，避免手动删除退出凭据。
+- 工作区登记失败时，插件会回收未接单的初始记录。升级后，能确认进程已退出的旧版孤立标记不会阻塞其他项目。若身份无法确认，请按报错中的任务 ID 核对状态目录。
 
 ## 升级
 
