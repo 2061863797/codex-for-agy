@@ -200,7 +200,10 @@ export function write(file: string, value: unknown, exclusive = false): boolean 
       }
     } else retryIo(() => fs.renameSync(temp, file));
     return true;
-  } finally { fs.rmSync(temp, { force: true }); }
+  } finally {
+    // 非递归 rmSync 不保证应用重试参数，单文件清理仍用 retryIo。
+    retryIo(() => fs.rmSync(temp, { force: true, maxRetries: 4, retryDelay: 10 }));
+  }
 }
 
 export function readTask(file: string): Task | undefined {
@@ -248,7 +251,7 @@ const recovery = z.object({
 export function writeTaskMarker(file: string, suffix: '.collected' | '.recovered', value: unknown): void {
   const marker = file + suffix;
   if (write(marker, value, true) && !fs.lstatSync(file + '.json', { throwIfNoEntry: false })) {
-    fs.rmSync(marker, { force: true });
+    retryIo(() => fs.rmSync(marker, { force: true, maxRetries: 4, retryDelay: 10 }));
     throw new TaskError('TASK_RECORD_INVALID', '写入标记时任务正文已移除。');
   }
 }
@@ -280,14 +283,14 @@ export function coordinate<T>(dir: string, action: () => T, depth = 0): T {
   for (let n = 0; n < 80; n++) {
     if (write(lock, self, true)) {
       try { return action(); }
-      finally { if (owner.parse(read(lock)).token === self.token) fs.unlinkSync(lock); }
+      finally { if (owner.parse(read(lock)).token === self.token) retryIo(() => fs.unlinkSync(lock)); }
     }
     if (n % 10 === 5 && depth < 2) {
       try {
         const previous = owner.parse(read(lock));
         if (identityState(previous.pid, previous.createdAt, undefined, true) === 'EXITED') {
           coordinate(dir, () => {
-            if (owner.parse(read(lock)).token === previous.token) fs.unlinkSync(lock);
+            if (owner.parse(read(lock)).token === previous.token) retryIo(() => fs.unlinkSync(lock));
           }, depth + 1);
         }
       } catch (e) { if (!absent(e)) throw e; }

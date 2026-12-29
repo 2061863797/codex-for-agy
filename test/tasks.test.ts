@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import childProcess, { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { cancelTask, pruneTasks, submitTask, taskStatus } from '../src/tasks/index.js';
-import { pidExists, requireSelfIdentity } from '../src/tasks/identity.js';
+import { captureCreatedAt, pidExists, requireSelfIdentity } from '../src/tasks/identity.js';
 import { stopped } from '../src/tasks/job.js';
-import { directory, MAX_COMPLETED_TASKS, POSIX_SYSTEM_DIRECTORIES, TASK_ARTIFACTS, validateWorkspaceSafety, write } from '../src/tasks/store.js';
+import { coordinate, directory, MAX_COMPLETED_TASKS, POSIX_SYSTEM_DIRECTORIES, TASK_ARTIFACTS, validateWorkspaceSafety, write, writeTaskMarker } from '../src/tasks/store.js';
 import type { Config, ToolResult } from '../src/types.js';
 
 function fixture(t: TestContext) {
@@ -320,6 +320,19 @@ function writeEntry(dir: string, cwd: string, overrides: Record<string, unknown>
   }));
   return { taskId, file, token };
 }
+
+test('诊断日志仅统计普通文件大小，lstat 显示非普通文件时返回零字节', async t => {
+  const { config, cwd } = fixture(t);
+  const debugLogPath = path.join(cwd, 'debug.log');
+  fs.writeFileSync(debugLogPath, 'abc');
+  const { taskId } = writeEntry(directory(config), cwd, { debugLogPath });
+  const log = async () => (await taskStatus(config, { task_id: taskId })).rawLog as ToolResult;
+  assert.equal((await log()).writtenBytes, 3);
+  const stat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof stat>) =>
+    args[0] === debugLogPath ? { isFile: (): boolean => false, size: 42 } : stat(...args));
+  assert.equal((await log()).writtenBytes, 0);
+});
 
 test('v3 领取结果时历史清理已完成，不留下孤立的领取标记', async t => {
   const { config, cwd } = fixture(t);
@@ -803,6 +816,64 @@ test('directory() 拦截符号链接和 UNC 状态目录，write() 在瞬时 EPE
   assert.equal(write(target, { ok: true }), true);
   assert.equal(failedOnce, true);
   assert.equal(fs.readFileSync(target, 'utf8'), '{"ok":true}');
+});
+
+test('coordinate() 清除失效锁和释放恢复锁时重试瞬时 EBUSY', t => {
+  const { cwd } = fixture(t);
+  const lock = path.join(cwd, 'guard');
+  fs.writeFileSync(lock, JSON.stringify({ token: randomUUID(), pid: 999999 }));
+  t.mock.method(process, 'kill', (pid: number) => {
+    if (pid === 999999) throw Object.assign(new Error('exited'), { code: 'ESRCH' });
+    return true;
+  });
+  const busy = new Set([lock, lock + '.recovery']);
+  let failRelease = false;
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, 'unlinkSync', (target: fs.PathLike) => {
+    if (failRelease && String(target) === lock) {
+      failRelease = false;
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+    if (busy.delete(String(target))) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    unlink(target);
+  });
+  assert.equal(coordinate(cwd, () => 'ok'), 'ok');
+  assert.equal(busy.size, 0);
+  failRelease = true;
+  assert.equal(coordinate(cwd, () => 'release'), 'release');
+  assert.deepEqual(fs.readdirSync(cwd), []);
+});
+
+test('write() 清理临时文件和 writeTaskMarker() 回滚标记时重试瞬时 EPERM，保留原错误', t => {
+  const { cwd } = fixture(t);
+  const file = path.join(cwd, 'task');
+  const rm = fs.rmSync;
+  const failed = new Set<fs.PathLike>();
+  const optionsSeen: fs.RmOptions[] = [];
+  t.mock.method(fs, 'rmSync', (target: fs.PathLike, options?: fs.RmOptions) => {
+    if (String(target).startsWith(file) && !failed.has(target)) {
+      failed.add(target);
+      if (options) optionsSeen.push(options);
+      throw Object.assign(new Error('busy'), { code: 'EPERM' });
+    }
+    if (String(target).startsWith(file) && options) optionsSeen.push(options);
+    rm(target, options);
+  });
+  assert.throws(() => writeTaskMarker(file, '.collected', true), { code: 'TASK_RECORD_INVALID' });
+  assert.equal(failed.size, 2);
+  assert.equal(optionsSeen.length, 4);
+  assert.ok(optionsSeen.every(options => options.force === true && options.maxRetries === 4 && options.retryDelay === 10));
+  assert.deepEqual(fs.readdirSync(cwd), []);
+});
+
+test('probeCreatedAt() 的 PowerShell 命令禁用模块自动加载', { skip: process.platform !== 'win32' }, t => {
+  let command = '';
+  t.mock.method(childProcess, 'execFileSync', (_file: string, args: string[]) => {
+    command = args[args.indexOf('-Command') + 1];
+    return '123';
+  });
+  assert.equal(captureCreatedAt(process.ppid), '123');
+  assert.ok(command.startsWith("$ErrorActionPreference='Stop';$PSModuleAutoLoadingPreference='None';"));
 });
 
 test('并发清理留下 .pruning 中间态时无锁列出任务仍成功', async t => {

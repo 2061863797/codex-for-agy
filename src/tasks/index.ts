@@ -160,7 +160,10 @@ function present(task: Task, summary = false): ToolResult {
     }
     if (!summary) {
       let writtenBytes = 0;
-      try { writtenBytes = fs.statSync(result.debugLogPath).size; } catch { /* 日志文件可能已被清理。 */ }
+      try {
+        const stat = fs.lstatSync(result.debugLogPath, { throwIfNoEntry: false });
+        if (stat?.isFile()) writtenBytes = stat.size;
+      } catch { /* 日志文件可能已被清理。 */ }
       rawLog = {
         path: result.debugLogPath, maxBytes: MAX_DEBUG_LOG_BYTES, writtenBytes,
         truncated: writtenBytes >= DEBUG_LOG_SOFT_LIMIT

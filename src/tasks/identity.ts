@@ -19,7 +19,7 @@ function probeCreatedAt(pid: number, onDiagnostic?: (message: string) => void) {
   onDiagnostic?.('Windows identity read started: ' + pid);
   try {
     const output = childProcess.execFileSync(powershellPath, ['-NoProfile', '-NonInteractive', '-Command',
-      "$ErrorActionPreference='Stop';$p=[Diagnostics.Process]::GetProcessById([int]$env:CODEX_FOR_AGY_IDENTITY_PID);try{$handle=$p.Handle;[Console]::Out.Write($p.StartTime.ToUniversalTime().ToFileTimeUtc().ToString())}finally{$p.Dispose()}"],
+      "$ErrorActionPreference='Stop';$PSModuleAutoLoadingPreference='None';$p=[Diagnostics.Process]::GetProcessById([int]$env:CODEX_FOR_AGY_IDENTITY_PID);try{$handle=$p.Handle;[Console]::Out.Write($p.StartTime.ToUniversalTime().ToFileTimeUtc().ToString())}finally{$p.Dispose()}"],
     { windowsHide: true, encoding: 'utf8', timeout: 5000, maxBuffer: 8192, stdio: ['ignore', 'pipe', onDiagnostic ? 'pipe' : 'ignore'],
       env: { ...process.env, CODEX_FOR_AGY_IDENTITY_PID: String(pid) } }).trim();
     if (/^[0-9]{1,30}$/.test(output)) return { createdAt: output };
