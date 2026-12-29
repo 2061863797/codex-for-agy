@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-for-agy",
   "displayName": "Codex for agy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "按你的要求将当前项目的只读分析或编码任务交给本机 Codex，支持进度查询、取消和会话续接。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

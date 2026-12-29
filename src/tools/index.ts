@@ -1,9 +1,12 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { CallToolRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, type CallToolResult, type ServerNotification, type ServerRequest } from '@modelcontextprotocol/sdk/types.js';
+import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import { z } from 'zod';
 import { queryCodex } from '../codex/index.js';
 import { absolutePath, effortName, modelName } from '../config.js';
-import { cancelTask, submitTask, taskStatus } from '../tasks/index.js';
+import { errorTask, isPublicError, normalizeModels, normalizeQuota, normalizeTaskResult,
+  normalizeTasks, RESULT_SCHEMA_VERSION, StatusEnvelopeSchema, summarizeTask, TaskResultSchema } from '../protocol/result.js';
+import { cancelTask, submitTask, taskStatus, type TaskProgressListener } from '../tasks/index.js';
 import type { Config, StatusInput, TaskInput, ToolResult } from '../types.js';
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/);
@@ -17,7 +20,7 @@ const task = {
   model: modelName.optional().describe('省略时使用已登记会话、服务配置或 Codex 默认模型。'),
   effort: effortName.optional().describe('推理强度。用 codex_status 的 models 视图查看支持的值。'),
   conversation_id: id.optional().describe('续接本服务在同一目录中已结束的会话。省略时新建。'),
-  async_mode: z.boolean().optional().describe('true 时后台执行，接单后返回 taskId。默认同步等待。'),
+  async_mode: z.boolean().optional().describe('默认同步等待。仅当用户指定异步或确有其他工作可并行时传 true，接单后返回 taskId。'),
   timeout_minutes: minutes().describe('同步等待上限（分钟），默认 45 秒。到期返回 taskId，任务继续。不能与 async_mode=true 同用。'),
   execution_timeout_minutes: minutes().describe('执行期限（分钟），超时请求中断。默认不限制。'),
   debug_log: z.boolean().optional().describe('启用经过脱敏的诊断日志，默认关闭。')
@@ -36,7 +39,10 @@ function invalid(error: string): ToolResult {
   return { status: 'FAILED', errorCode: 'INVALID_ARGUMENT', error };
 }
 
-async function getStatus(config: Config, args: StatusInput, signal: AbortSignal): Promise<ToolResult> {
+const validateTaskOutput = (result: ToolResult) => { normalizeTaskResult(result); };
+
+async function getStatus(config: Config, args: StatusInput, signal: AbortSignal,
+  onProgress?: TaskProgressListener): Promise<ToolResult> {
   if (args.view === 'tasks') {
     if (!args.workspace_dir || Object.keys(args).length !== 2) return invalid('view=tasks 只能搭配 workspace_dir');
     return taskStatus(config, args, signal);
@@ -55,96 +61,116 @@ async function getStatus(config: Config, args: StatusInput, signal: AbortSignal)
   }
   if (args.wait_for === 'revision' && args.after_revision === undefined) return invalid('按 revision 等待需要 after_revision');
   if (args.wait_ms && !args.wait_for && args.after_revision === undefined) return invalid('等待时请指定 wait_for 或 after_revision');
-  return taskStatus(config, args, signal);
+  return taskStatus(config, args, signal, onProgress, validateTaskOutput);
 }
 
-const output = z.object({
-  schemaVersion: z.literal(1),
-  status: z.enum(['RUNNING', 'SUCCESS', 'FAILED', 'CANCELLED', 'TIMEOUT']),
-  kind: z.enum(['task', 'tasks', 'quota', 'models']),
-  taskId: z.string().optional(),
-  conversationId: z.string().optional(),
-  revision: z.number().int().optional(),
-  phase: z.string().optional(),
-  response: z.string().optional(),
-  partialResponse: z.string().optional(),
-  workspaceChanged: z.boolean().optional(),
-  workspaceChangeSummary: z.array(z.string()).optional(),
-  tasks: z.array(z.object({ taskId: z.string(), status: z.string() }).passthrough()).optional(),
-  data: z.object({}).passthrough().optional(),
-  errorCode: z.string().optional(),
-  error: z.string().optional()
-}).passthrough();
+function statusKind(name: string, args: Record<string, unknown>): 'task' | 'quota' | 'models' | 'tasks' {
+  if (name !== 'codex_status') return 'task';
+  if (args.view === 'models') return 'models';
+  if (args.view === 'tasks') return 'tasks';
+  return args.task_id === undefined ? 'quota' : 'task';
+}
 
-function reply(kind: string, result: ToolResult): CallToolResult {
-  const payload = { ...result, kind, schemaVersion: 1 };
-  return {
-    isError: result.status !== 'SUCCESS' && result.status !== 'RUNNING' || !!result.errorCode,
-    content: [{ type: 'text', text: JSON.stringify(payload) }],
-    structuredContent: payload
+function callResult(payload: ReturnType<typeof normalizeTaskResult>): CallToolResult {
+  return { isError: isPublicError(payload), content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+}
+
+function statusResult(kind: 'task' | 'quota' | 'models' | 'tasks', data: unknown, failed = false): CallToolResult {
+  const payload = StatusEnvelopeSchema.parse({ schemaVersion: RESULT_SCHEMA_VERSION, kind, data });
+  return { isError: failed, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+}
+
+function reply(name: string, args: Record<string, unknown>, result: ToolResult): CallToolResult {
+  const kind = statusKind(name, args);
+  if (kind === 'quota') return statusResult(kind, normalizeQuota(result), result.status !== 'SUCCESS' || !!result.errorCode);
+  if (kind === 'models') return statusResult(kind, normalizeModels(result), result.status !== 'SUCCESS' || !!result.errorCode);
+  if (kind === 'tasks') return statusResult(kind, normalizeTasks(result), result.status !== 'SUCCESS' || !!result.errorCode);
+  const value = normalizeTaskResult(result, args.after_revision !== undefined && Number(result.revision) === args.after_revision);
+  return name === 'codex_status' ? statusResult('task', args.view === 'summary' || result.summary === true ? summarizeTask(value) : value, isPublicError(value))
+    : callResult(value);
+}
+
+type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
+
+function progressListener(extra: ToolExtra): TaskProgressListener | undefined {
+  const token = extra._meta?.progressToken;
+  if (token === undefined) return;
+  let lastRevision = -1;
+  let emitted = 0;
+  let pending = false;
+  return (task, heartbeat = false) => {
+    const revision = typeof task.revision === 'number' ? task.revision : lastRevision + 1;
+    if (!heartbeat && revision <= lastRevision && task.status === 'RUNNING') return;
+    if (revision > lastRevision) lastRevision = revision;
+    if (pending) return;
+    pending = true;
+    const message = [task.status, task.phase, task.taskId, task.errorCode, heartbeat ? 'heartbeat' : undefined]
+      .filter(Boolean).join(' · ').slice(0, 512);
+    void extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: ++emitted, message } })
+      .catch(() => {}).finally(() => { pending = false; });
   };
 }
 
 export function createServer(config: Config, version: string): McpServer {
   const server = new McpServer({ name: 'codex-for-agy', title: 'Codex for agy', version });
-  const calls = new Map<string, (args: Record<string, unknown>, signal: AbortSignal) => Promise<CallToolResult>>();
+  const calls = new Map<string, (args: Record<string, unknown>, extra: ToolExtra) => Promise<CallToolResult>>();
 
   function register<S extends z.ZodRawShape>(name: string, description: string, shape: S,
-    execute: (args: z.output<z.ZodObject<S>>, signal: AbortSignal) => Promise<ToolResult>) {
+    execute: (args: z.output<z.ZodObject<S>>, signal: AbortSignal, extra: ToolExtra) => Promise<ToolResult>) {
     const schema = z.object(shape).strict();
-    const invoke = async (args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> => {
-      const kind = name !== 'codex_status' ? 'task'
-        : args.view === 'models' || args.view === 'tasks' ? args.view : args.task_id === undefined ? 'quota' : 'task';
+    const invoke = async (args: Record<string, unknown>, extra: ToolExtra): Promise<CallToolResult> => {
       const parsed = schema.safeParse(args);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
         const message = issue.code === 'unrecognized_keys' ? '存在未支持的参数，请按工具定义调用'
           : issue.path.join('.') + ' 参数无效。' + (issue.code === 'invalid_enum_value' ? '允许的值为 ' + issue.options.join('、') : issue.message);
-        return reply(kind, invalid(message));
+        return reply(name, args, invalid(message));
       }
       try {
-        return reply(kind, await execute(parsed.data, signal));
-      } catch {
-        return reply(kind, { status: 'FAILED', errorCode: 'TOOL_FAILED', error: '工具调用失败，请检查本机配置、状态目录及访问权限。' });
+        return reply(name, args, await execute(parsed.data, extra.signal, extra));
+      } catch (error) {
+        const value = error instanceof Error ? error.message : '工具调用失败，请检查本机配置、状态目录及访问权限。';
+        return reply(name, args, { status: 'FAILED', errorCode: 'TOOL_FAILED', error: value });
       }
     };
     calls.set(name, invoke);
     server.registerTool(name, {
-      description, inputSchema: schema, outputSchema: output,
+      description, inputSchema: schema, outputSchema: name === 'codex_status' ? StatusEnvelopeSchema : TaskResultSchema,
       annotations: {
         readOnlyHint: name === 'codex_status' || name === 'codex_ask',
         destructiveHint: name === 'codex_code',
         idempotentHint: name === 'codex_status' || name === 'codex_cancel_task',
         openWorldHint: name !== 'codex_cancel_task'
       }
-    }, (args, extra) => invoke(args, extra.signal));
+    }, (args, extra) => invoke(args, extra));
   }
 
-  async function delegate(mode: 'ask' | 'code', input: TaskInput, signal: AbortSignal): Promise<ToolResult> {
+  async function delegate(mode: 'ask' | 'code', input: TaskInput, signal: AbortSignal, extra: ToolExtra): Promise<ToolResult> {
     if (input.async_mode && input.timeout_minutes !== undefined) {
       return invalid('async_mode=true 时请省略同步等待参数 timeout_minutes');
     }
-    return submitTask(config, mode, input, signal);
+    return submitTask(config, mode, input, signal, progressListener(extra));
   }
 
   register('codex_ask', '请本机 Codex 只读分析、问答或复核。RUNNING 时按 taskId 查询原任务。',
     { ...task, read_only: z.literal(true).optional().describe('只允许 true，需要修改请使用 codex_code。') },
-    (args, signal) => delegate('ask', args, signal));
+    (args, signal, extra) => delegate('ask', args, signal, extra));
   register('codex_code', '在用户授权范围内请本机 Codex 编码和测试。失败或取消保留改动，调用方需检查结果。',
     { ...task, auto_approve: z.boolean().optional().describe('编码时默认开启 Codex 自动复核，仍受沙箱约束。') },
-    (args, signal) => delegate('code', args, signal));
+    (args, signal, extra) => delegate('code', args, signal, extra));
   register('codex_status', '空参数查额度，view=models 查模型，view=tasks 加 workspace_dir 找回任务。'
-    + '有 task_id 时默认 full 领取结果，summary 只查进度和状态。等待结果用 wait_for=terminal 和 wait_ms，等待进度用 progress，'
-    + '等待版本变化用 revision 加 after_revision。RUNNING 时继续按同一 ID 查。', status, (args, signal) => getStatus(config, args, signal));
+    + '首次提交即使同步完成也保留在列表中。按 task_id 默认 full 领取结果，summary 只查进度和状态。等待结果用 wait_for=terminal 和 wait_ms，等待进度用 progress，'
+    + '等待版本变化用 revision 加 after_revision。RUNNING 时继续按同一 ID 查。', status,
+    (args, signal, extra) => getStatus(config, args, signal, progressListener(extra)));
   register('codex_cancel_task', '按 task_id 请求中断。确认终态前请继续查询，已完成的任务返回原结果，不还原文件。',
-    { task_id: id }, (args, signal) => cancelTask(config, args.task_id, signal));
+    { task_id: id }, (args, signal, extra) => cancelTask(config, args.task_id, signal, progressListener(extra), validateTaskOutput));
 
   // 在 SDK 默认的参数错误处理之前统一校验，使失败结果也保留 structuredContent。
   server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args, task } = request.params;
-    if (task) return reply('task', invalid('请用 async_mode 提交后台任务'));
+    if (task) return reply(name, args ?? {}, invalid('请用 async_mode 提交后台任务'));
     const handler = calls.get(name);
-    return handler ? handler(args ?? {}, extra.signal) : reply('task', { status: 'FAILED', errorCode: 'TOOL_NOT_FOUND', error: '工具不存在' });
+    return handler ? handler(args ?? {}, extra) : callResult(errorTask('TOOL_NOT_FOUND', '工具不存在'));
   });
   return server;
 }

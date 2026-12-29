@@ -1,6 +1,6 @@
 {
   "name": "codex-for-agy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "通过 Antigravity 原生插件向本机 Codex 委派任务",
   "type": "module",
   "bin": {

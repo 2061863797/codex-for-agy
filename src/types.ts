@@ -35,14 +35,40 @@ export type Mode = 'ask' | 'code';
 
 export interface Progress {
   phase: string;
+  startPending?: boolean;
   commands: number;
   files: number;
   conversationId?: string;
   partialResponse?: string;
+  executionStatus?: string;
+  filesRead?: number;
+  filesChanged?: number;
+  commandsRun?: number;
+  toolCalls?: number;
+  responseChars?: number;
+  latestText?: string;
+  progressRevision?: number;
+  lastOutputAt?: number;
+  lastProgressAt?: number;
+  lastActivity?: {
+    tool?: string;
+    file?: string;
+    command?: string;
+  };
+  recentTools?: Array<{
+    stepId: string;
+    stepIndex?: number;
+    tool?: string;
+    file?: string;
+    command?: string;
+    state: 'ACTIVE' | 'DONE';
+    success?: boolean;
+  }>;
 }
 
 export interface Execution {
   status: 'SUCCESS' | 'FAILED' | 'CANCELLED';
+  executionStarted?: boolean;
   response?: string;
   conversationId?: string;
   model?: string;
@@ -50,4 +76,8 @@ export interface Execution {
   error?: string;
   errorCode?: string;
   partialResponse?: string;
+  executionStatus?: string;
+  processExitCode?: number;
+  usage?: Record<string, unknown>;
+  exitReason?: string;
 }

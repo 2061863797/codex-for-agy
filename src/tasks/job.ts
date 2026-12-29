@@ -146,3 +146,18 @@ export function stopped(file: string, token: string): boolean {
     return fs.lstatSync(file + '.stopped').isFile() && fs.readFileSync(file + '.stopped', 'utf8') === token;
   } catch { return false; }
 }
+
+// 旧版可能在删除目录登记和正文之后才遇到被占用的 .armed。
+// 没有任务记录可供比对时，只接受同一任务的两份原生 UUID 退出凭据。
+export function confirmedJobPair(file: string, expected?: string): boolean {
+  if (process.platform !== 'win32') return false;
+  try {
+    const armed = fs.lstatSync(file + '.armed', { bigint: true });
+    const receipt = fs.lstatSync(file + '.stopped', { bigint: true });
+    if (!armed.isFile() || !receipt.isFile() || armed.size !== 36n || receipt.size !== 36n
+      || (armed.dev === receipt.dev && armed.ino === receipt.ino)) return false;
+    const token = fs.readFileSync(file + '.armed', 'utf8');
+    if (expected !== undefined && token !== expected) return false;
+    return /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(token) && stopped(file, token);
+  } catch { return false; }
+}

@@ -3,17 +3,10 @@ import { readFileSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { clean, obj, redact, str, type Obj } from '../shared/sanitize.js';
 import type { Config } from '../types.js';
 
-export type Obj = Record<string, unknown>;
-export function obj(value: unknown): Obj {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Obj : {};
-}
-export const str = (v: unknown): string => typeof v === 'string' ? v : '';
-export function clean(message: string): string {
-  return message.replace(/(Bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[已隐藏]')
-    .replace(/\bsk-[a-zA-Z0-9_-]{12,}/g, '[已隐藏]').slice(0, 1500);
-}
+export { clean, obj, redact, str, type Obj };
 export class CodexError extends Error {
   constructor(public code: string, message: string) { super(clean(message)); }
 }
@@ -62,6 +55,7 @@ export class Rpc {
   private pending = new Map<number, Pending>();
   private lastError = '';
   private closed: Promise<void>;
+  private closing?: Promise<void>;
   private broken?: Error;
   onEvent?: (method: string, params: Obj) => void;
   onFailure?: (e: Error) => void;
@@ -184,7 +178,11 @@ export class Rpc {
     } while (cursor);
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return this.closing ??= this.shutdown();
+  }
+
+  private async shutdown(): Promise<void> {
     this.onFailure = undefined;
     this.onEvent = undefined;
     this.child.stdin.end();

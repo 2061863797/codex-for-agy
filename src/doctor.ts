@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { queryCodex } from './codex/index.js';
-import { clean, obj } from './codex/rpc.js';
+import { clean, obj } from './shared/sanitize.js';
 import { absolutePath, resolveConfigPath } from './config.js';
 import { powershellPath } from './tasks/identity.js';
 import { stripExtendedPrefix, TaskError, write } from './tasks/store.js';
@@ -120,17 +120,21 @@ export async function runDoctor(config: Config, options: DoctorOptions = {}): Pr
   const stateDirCheck = probeStateDir(config.stateDir, platform);
   const powershell = checkPowerShell(platform, options.languageMode);
 
-  const codexOk = codexReport.status === 'SUCCESS';
+  const account = obj(codexReport.data);
+  const needsLogin = account.authenticated === false && account.requiresOpenaiAuth !== false;
+  const codexFailure = codexReport.status !== 'SUCCESS' ? codexReport : needsLogin
+    ? { errorCode: 'AUTH_REQUIRED', error: '当前 Codex 需要认证，请先完成登录并运行 codex login status。' }
+    : undefined;
   const data: Record<string, unknown> = {
-    ...obj(codexReport.data),
+    ...account,
     stateDir: config.stateDir,
-    ...(codexOk ? {} : { codex: { ok: false, errorCode: codexReport.errorCode, error: codexReport.error } }),
+    ...(codexFailure && { codex: { ok: false, errorCode: codexFailure.errorCode, error: codexFailure.error } }),
     config: configInfo,
     stateDirCheck,
     powershell
   };
 
-  const firstFailure = !codexOk ? codexReport : !stateDirCheck.ok ? stateDirCheck : !powershell.ok ? powershell : undefined;
+  const firstFailure = codexFailure ?? (!stateDirCheck.ok ? stateDirCheck : !powershell.ok ? powershell : undefined);
   if (!firstFailure) return { kind: 'doctor', status: 'SUCCESS', data };
   return {
     kind: 'doctor', status: 'FAILED',
