@@ -1,11 +1,11 @@
-# Codex for agy 插件 1.1.0
+# Codex for agy 插件 1.2.0
 
 本插件适用于 **Antigravity CLI 与桌面应用**（**暂不兼容 Antigravity 独立 IDE**），将指定任务安全委派给本机 Codex CLI 执行。解压 ZIP 即可安装，包内已自带服务代码与全部生产依赖，无需保留源码仓库或执行 `npm install`。
 
-- **4 个内置工具**：`codex_ask`（只读分析/复核）、`codex_code`（工作区授权编码）、`codex_status`（进度、结果、模型、额度与找回任务）、`codex_cancel_task`（取消并核验终态）。
-- **协作资产**：`/codex` 技能（`skills/codex/SKILL.md`）与 `codex-delegation.md` 常驻规则，约定授权边界、分工、找回、续接和验收规范。
+- **5 个内置工具**：`codex_ask`（只读分析/复核）、`codex_code`（工作区授权编码）、`codex_status`（进度、结果、模型、额度与找回任务）、`codex_wait`（后台主动唤醒等待，默认 `background: "always"` + `view: "summary"`）、`codex_cancel_task`（取消并核验终态）。
+- **协作资产**：`/codex` 工具协作技能（`skills/codex/SKILL.md`）、`/codex-collab` 双模型细分协同开发技能（`skills/codex-collab/SKILL.md`）与 `codex-delegation.md` 常驻规则，约定授权边界、任务路由、并行 Worktree、后台主动唤醒与验收规范。
 - **详细参数与排错参考**：完整工具协议、JSON 示例与错误码说明见随包附带的 [USAGE.md](USAGE.md)。
-- **结果协议** 所有工具使用 `schemaVersion: 3`。`codex_status` 使用 `{ schemaVersion, kind, data }` 封装。读取旧任务时会把 `FAILED` 映射为 `ERROR`，把 `CODEX` 失败阶段映射为 `CLI`，保留原始记录。
+- **结果协议** 所有工具使用 `schemaVersion: 3`。`codex_status` 与 `codex_wait` 使用 `{ schemaVersion, kind, data }` 封装。读取旧任务时会把 `FAILED` 映射为 `ERROR`，把 `CODEX` 失败阶段映射为 `CLI`，保留原始记录。
 - **判断任务状态** 启动回执挂起时仍会记录进度。服务核对启动回执或本次用户消息标识后才发送中断或采纳完成结果。出现 `TURN_START_UNCONFIRMED` 时，即使 `executionStarted` 为 `false`，也请先核查原任务和工作区，避免重复执行。进程退出待确认时继续查询原任务。执行超时后，`status` 和 `executionStatus` 均为 `TIMEOUT`。
 
 > 全局安装与项目级安装（`.agents/plugins/codex-for-agy/`）请二选一，避免重复加载导致工具冲突。
@@ -14,7 +14,7 @@
 
 1. 安装 **Node.js 20 或更高版本**，确认 `node --version` 正常输出，且图形客户端启动时也能从 `PATH` 找到 `node.exe`。
 2. 安装 **Codex CLI**，确认 `codex --version` 正常。需要登录时，用 `codex login status` 核对认证状态。
-3. 把 `codex-for-agy-plugin-1.1.0.zip` 解压到本地目录（确认目录内直接包含 `plugin.json`、`install.ps1` 与 `dist/`）。
+3. 把 `codex-for-agy-plugin-1.2.0.zip` 解压到本地目录（确认目录内直接包含 `plugin.json`、`install.ps1` 与 `dist/`）。
 
 ## 一键安装（推荐）
 
@@ -46,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 - **单项目安装**：将整个解压目录复制到该项目的 `.agents/plugins/codex-for-agy/` 下（项目须为可信工作区，否则可执行组件不会加载）。
 
-安装完成后打开一个新会话，确认 `/codex` 技能与 `codex` MCP 服务各出现一次。
+安装完成后打开一个新会话，确认 `/codex`、`/codex-collab` 技能与 `codex` MCP 服务均已加载。
 
 ## 自检与指定 Codex 路径
 
@@ -109,7 +109,7 @@ node dist/index.js --doctor
 
 - 默认同步等待 45 秒。可将 `timeout_minutes` 设为小于客户端超时的值（未知时用 `1` 分钟）。等待到期返回 `RUNNING` 与 `taskId`，任务继续执行。只有 `execution_timeout_minutes` 会限制任务总执行时长。
 - 仅在用户明确要求异步或确有其他工作可并行时传 `async_mode: true` 并省略 `timeout_minutes`。单纯耗时长仍按同步流程处理。
-- 收到 `RUNNING` 后，使用原 `taskId` 调用 `codex_status` 传 `wait_for: "terminal"`、`wait_ms: 50000`、`view: "summary"` 等待结束，看到终态后再用 `view: "full"` 领取完整结果。
+- 收到 `RUNNING` 后（同步等待超时或异步提交），优先调用 `codex_wait({ task_id })`（在 Antigravity 中自动后台运行，默认最长等 60 分钟且返回 `summary`、不写已领取标记），期间 agy 可并行做其他工作或休眠等待自动唤醒；唤醒看到终态后再用 `codex_status({ task_id, view: "full" })` 领取完整结果。兜底也可用 `codex_status` 传 `wait_for: "terminal"`、`wait_ms: 50000`、`view: "summary"`。
 - 首次响应丢失时，用 `codex_status` 传 `view: "tasks"` 和原 `workspace_dir` 找回活动和未领取的任务。同步完成的任务也保留在列表中，按 ID 读取完整终态或取消时返回终态才标记已领取。不要重复提交。
 - 任务状态和会话记录保存在插件目录之外。已完成且确认退出的任务自动保留最近 **100** 条。文件占用导致清理中断时，后续提交会重新核验并重试。请保留 `.pruning` 等状态文件，避免手动删除退出凭据。
 - 工作区登记失败时，插件会回收未接单的初始记录。升级后，能确认进程已退出的旧版孤立标记不会阻塞其他项目。若身份无法确认，请按报错中的任务 ID 核对状态目录。
@@ -149,7 +149,8 @@ USAGE.md                完整参考文档（参数、示例、边界与错误�
 config.example.json     用户配置示例
 LICENSE / NOTICE        MIT 许可与第三方依赖声明
 assets/                 插件图标资源
-skills/codex/           /codex 协作技能（SKILL.md）
+skills/codex/           /codex 工具协作技能（SKILL.md）
+skills/codex-collab/    /codex-collab 双模型细分协同开发技能（SKILL.md）
 rules/                  授权与防回调规则（codex-delegation.md）
 dist/                   编译后的 MCP 服务与后台 worker 运行时
 node_modules/           打包随附的生产运行依赖

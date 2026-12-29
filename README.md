@@ -2,7 +2,7 @@
 
 让 Antigravity（CLI 与桌面应用）通过原生插件调用本机 Codex CLI 执行只读分析、代码复核和授权编码。任务在独立后台进程中运行，连接断开后仍可用 `taskId` 找回、查询进度、取消或基于原会话继续对话。**暂不兼容 Antigravity 独立 IDE。**
 
-**1.1.0 · Antigravity 原生插件（内置本地 stdio MCP） · 结果协议 `schemaVersion: 3`**
+**1.2.0 · Antigravity 原生插件（内置本地 stdio MCP） · 结果协议 `schemaVersion: 3`**
 
 [快速开始](#快速开始) · [插件使用说明](plugin/README.md) · [使用示例](#使用示例) · [参数说明](#参数) · [配置模型与推理强度](#配置) · [安全与运行边界](#安全与运行边界) · [常见问题](#常见问题) · [更新与卸载](#更新与卸载)
 
@@ -12,13 +12,14 @@
 
 ## 提供的工具
 
-插件内置一个本地 stdio MCP 服务（注册名为 `codex`），向 agy 暴露以下四个工具：
+插件内置一个本地 stdio MCP 服务（注册名为 `codex`，`mcp_config.json` 配置 `timeoutSeconds: -1` 与 `tools.codex_wait.background: "always"`），向 agy 暴露以下五个工具，并附带 `/codex`（工具协作规范）与 `/codex-collab`（双模型细分协同开发 SOP）两个技能：
 
 | 工具 | 用途 |
 | --- | --- |
 | `codex_ask` | 只读问答、分析、调研与代码复核；`read_only` 仅接受 `true` |
 | `codex_code` | 在授权工作区范围内编码并验证；默认开启 Codex 原生自动审批与工作区写入沙箱 |
 | `codex_status` | 传 `{}` 查额度，传 `view: "models"` 查可用模型与推理强度，传 `view: "tasks"` 加 `workspace_dir` 找回任务，传 `task_id` 查询进度或领取结果 |
+| `codex_wait` | 后台等待指定 `task_id` 到达终态或出现错误码（含 `STOPPING` 异常）；在 Antigravity 中配置 `background: "always"` 自动挂后台并在完成后主动唤醒，默认最长 60 分钟且默认 `view: "summary"` 不写已领取标记 |
 | `codex_cancel_task` | 仅传 `task_id`，请求中断任务并核验终态，保留已产生的文件改动 |
 
 ## 快速开始
@@ -40,7 +41,7 @@ codex login status
 
 ### 2. 安装原生插件
 
-使用发布包 `codex-for-agy-plugin-1.1.0.zip`（已内置全部运行依赖），解压到长期保留的目录后，进入含 `plugin.json` 和 `dist` 的根目录执行。
+使用发布包 `codex-for-agy-plugin-1.2.0.zip`（已内置全部运行依赖），解压到长期保留的目录后，进入含 `plugin.json` 和 `dist` 的根目录执行。
 
 #### 一键安装（Windows PowerShell）
 
@@ -68,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 - **项目级安装**（仅单个项目可用）：将完整解压后的插件目录放到目标项目的 `.agents/plugins/codex-for-agy/` 下（项目须处于受信任模式，否则可执行组件不会加载）。
 
-安装完成后打开一个新的 Antigravity 会话，确认 `/codex` 技能与插件 MCP 服务各出现一次。可用自然语言试用：
+安装完成后打开一个新的 Antigravity 会话，确认 `/codex`、`/codex-collab` 技能与插件 MCP 服务均已加载。可用自然语言试用：
 
 - “让 Codex 只读检查当前项目的 README，引用第一行。”
 - “用 Codex 修复这条测试，范围限定在 src 和 test，执行相关测试。”
@@ -138,7 +139,24 @@ npm run package:plugin
 
 接单后立即返回 `RUNNING` 与 `taskId`，之后用该 `taskId` 查询或取消。若需遵循本机 Codex 审批策略而不使用原生自动审批，传 `"auto_approve": false`。
 
-### 等待结果与进度查询
+### 后台主动唤醒等待与进度查询
+
+当 `codex_ask` / `codex_code` 同步等待超时返回 `RUNNING`，或以 `async_mode: true` 并行提交后，优先调用 `codex_wait` 交由 Antigravity 后台等待并在结束时主动唤醒（期间 agy 可继续处理不冲突工作或休眠，免去循环轮询）：
+
+```json
+{
+  "name": "codex_wait",
+  "arguments": {
+    "task_id": "task_example"
+  }
+}
+```
+
+- `codex_wait` 默认 `timeout_minutes: 60`（上限 `1440`），到期仅返回当前状态快照，**不会**取消或中断后台任务。
+- `codex_wait` 默认 `view: "summary"`，终态时**不**写入 `.collected` 领取标记（避免后台唤醒消息丢失时任务从未领取列表消失）；唤醒后请用 `codex_status({ task_id, view: "full" })` 领取完整结果。如需一步领取可显式传 `view: "full"`。
+- 当任务进入公开终态，或虽仍为 `RUNNING` 但出现任何 `errorCode`（包括 `STOPPING` 阶段的 `PROCESS_TERMINATION_UNCONFIRMED`）时，`codex_wait` 会立即返回唤醒。
+
+若宿主环境未启用后台唤醒，或只需短时主动查询，可继续使用 `codex_status`：
 
 ```json
 {
@@ -254,6 +272,14 @@ MCP 客户端仍应使用 `codex_status` 读取最终结果。客户端提供 pr
 
 **默认同步等待。** 将 `timeout_minutes` 设为小于客户端超时的值（未知时建议 `1` 分钟）。即使预计耗时很长，也可以在同步等待到期后按原 ID 继续查询。仅在用户明确要求异步或确有其他工作可并行时传 `async_mode: true`，并省略 `timeout_minutes`。
 
+### `codex_wait` 参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `task_id` | 必填 | 待监听的原任务 `taskId` |
+| `timeout_minutes` | `60` | 本次等待预算（> 0 且 ≤ 1440 分钟）；到期只返回当前状态，不中断任务 |
+| `view` | `"summary"` | `"summary"` 仅作唤醒观察且不写 `.collected`；`"full"` 在终态时直接返回完整结果并标记已领取 |
+
 ### `codex_status` 合法参数组合
 
 | 查询模式 | 必传参数 | 允许的可选参数 |
@@ -320,7 +346,7 @@ MCP 客户端仍应使用 `codex_status` 读取最终结果。客户端提供 pr
 
 ## 结果与进度
 
-- 所有工具使用 `schemaVersion: 3`。任务工具直接返回完整 `TaskResult`，`codex_status` 返回 `{ schemaVersion, kind, data }` 封装。`structuredContent` 与文本块 `content[0].text` 始终是同一份 JSON。
+- 所有工具使用 `schemaVersion: 3`。任务工具直接返回完整 `TaskResult`，`codex_status` 与 `codex_wait` 返回 `{ schemaVersion, kind, data }` 封装。`structuredContent` 与文本块 `content[0].text` 始终是同一份 JSON。
 - 任务共有五种公开状态：`RUNNING`、`SUCCESS`、`ERROR`、`CANCELLED`、`TIMEOUT`。旧任务记录中的 `FAILED` 会在读取时映射为 `ERROR`，原始值保存在 `executionStatus`。`failureStage` 使用 `INPUT`、`PREPARING`、`CLI`、`RESULT`、`STOPPING`、`QUERY`，1.0.x 记录中的 `CODEX` 阶段会兼容归一为 `CLI`。
 - 运行中与非成功终态会在 `partialResponse` 中保留最近最多 8,000 字符的阶段性输出。`SUCCESS` 时完整答案在 `response` 中，且会清除 `partialResponse`。同一消息以 `item/completed` 给出的非空白 `final_answer` 为准，允许正式答案短于草稿。轮次快照可以补回缺失的答案或已确认更新的消息。失败时保留最新可确认消息的完整片段，较短的过程说明或旧快照不会截断已收到的内容。
 - 结果包含 `failureStage`、`errorMessage`、`nextAction`、`exitReason` 和可续接时的 `resumeExample`。安全失败、工作区冲突和退出未确认场景不会生成续接示例。
@@ -342,7 +368,7 @@ MCP 客户端仍应使用 `codex_status` 读取最终结果。客户端提供 pr
 - **不代答交互请求**：Codex App Server 发出的权限提升、命令/文件人工审批或 MCP elicitation 交互请求，均在桥接层自动拒绝并中止当前轮次（返回 `PERMISSION_BLOCKED`）。
 - **独立后台与 Windows 进程树保证**：MCP 前端断开只退出界面桥接，已登记的 worker（`detached: true`）继续执行直至结束；Windows 下通过独立的 Win32 Job Object 守护进程（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）与进程创建时间验证防止 PID 复用误判，仅在确认整个进程树退出并写出 `.stopped` 凭据后才公开终态并释放目录互斥。系统重启或宿主机强杀后不承诺继续运行。
 - **日志与凭据保护** 对错误消息中的 `Authorization: Bearer`、`Authorization: Basic`、常见密钥和令牌做脱敏。查询旧任务时也会过滤错误消息，磁盘上的旧文件保持原样。诊断日志默认关闭，开启 `debug_log: true` 时单文件上限约 5 MiB，仅记录时间戳、状态、阶段、进度计数与 `errorCode`。任务状态 JSON 与 Codex 自身会话历史仍可能包含项目内容。
-- **不提供的功能**：HTTP/SSE 远程传输、自动创建工作区副本/回滚文件、自动重试/换模型/降级推理强度、主动推送任务完成通知、运行中代用户回答交互审批。
+- **不提供的功能**：HTTP/SSE 远程传输、自动创建工作区副本/回滚文件、自动重试/换模型/降级推理强度、运行中代用户回答交互审批（任务完成唤醒依赖 Antigravity 宿主对 `codex_wait` 的 `background: "always"` 后台任务支持）。
 
 ## 数据存放位置
 

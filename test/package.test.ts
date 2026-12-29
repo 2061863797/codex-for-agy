@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const script = path.join(root, 'scripts/package-plugin.mjs');
 const readJson = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const pkg = readJson(path.join(root, 'package.json'));
-const tools = ['codex_ask', 'codex_cancel_task', 'codex_code', 'codex_status'];
+const tools = ['codex_ask', 'codex_cancel_task', 'codex_code', 'codex_status', 'codex_wait'];
 const windows = { skip: process.platform !== 'win32' };
 
 function temporaryOutput(t: TestContext): string {
@@ -26,17 +26,27 @@ function temporaryOutput(t: TestContext): string {
   return output;
 }
 
-test('原生插件与服务版本一致，技能覆盖四个工具，运行入口相对插件根目录', () => {
+test('原生插件与服务版本一致，技能覆盖五个工具并配置后台主动唤醒，运行入口相对插件根目录', () => {
   const plugin = path.join(root, 'plugin');
   const manifest = readJson(path.join(plugin, 'plugin.json'));
   assert.equal(manifest.name, pkg.name);
   assert.equal(manifest.version, pkg.version);
   assert.deepEqual(readJson(path.join(plugin, 'mcp_config.json')), {
-    mcpServers: { codex: { command: 'node', args: ['${PLUGIN_ROOT}/dist/index.js'] } }
+    mcpServers: {
+      codex: {
+        command: 'node',
+        args: ['${PLUGIN_ROOT}/dist/index.js'],
+        timeoutSeconds: -1,
+        tools: { codex_wait: { background: 'always' } }
+      }
+    }
   });
   const skill = fs.readFileSync(path.join(plugin, 'skills/codex/SKILL.md'), 'utf8');
   assert.match(skill, /^name: codex$/m);
   for (const name of tools) assert.ok(skill.includes(name), name);
+  const collab = fs.readFileSync(path.join(plugin, 'skills/codex-collab/SKILL.md'), 'utf8');
+  assert.match(collab, /^name: codex-collab$/m);
+  assert.ok(collab.includes('codex_wait'));
 });
 
 test('打包遇到同名用户目录时保留原文件', windows, t => {
@@ -51,7 +61,7 @@ test('打包遇到同名用户目录时保留原文件', windows, t => {
   assert.equal(readJson(file).name, 'other-project');
 });
 
-test('原生插件 ZIP 脱离仓库启动，列出四个工具并通过模拟 Codex 执行只读、编码和状态查询', windows, async t => {
+test('原生插件 ZIP 脱离仓库启动，列出五个工具并通过模拟 Codex 执行只读、编码、后台等待和状态查询', windows, async t => {
   const output = temporaryOutput(t);
   if ([pkg.main, 'dist/tasks/worker.js'].some(file => !fs.existsSync(path.join(root, file)))) {
     execFileSync(process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.json'],
@@ -115,6 +125,13 @@ test('原生插件 ZIP 脱离仓库启动，列出四个工具并通过模拟 Co
     assert.equal(code.managedProcess, 'EXITED');
     assert.equal(fs.readFileSync(path.join(workspace_dir, 'mock-change.txt'), 'utf8'), 'changed');
     assert.doesNotMatch(JSON.stringify(code), /fixture-secret/);
+    const waited = CallToolResultSchema.parse(await client.callTool({
+      name: 'codex_wait', arguments: { task_id: code.taskId }
+    })).structuredContent as { schemaVersion: number; kind: string; data: Record<string, unknown> };
+    assert.equal(waited.schemaVersion, 3);
+    assert.equal(waited.kind, 'task');
+    assert.equal(waited.data.summary, true);
+    assert.equal(waited.data.status, 'SUCCESS');
     const status = CallToolResultSchema.parse(await client.callTool({
       name: 'codex_status', arguments: { task_id: code.taskId }
     })).structuredContent;
@@ -140,7 +157,7 @@ test('原生插件 ZIP 脱离仓库启动，列出四个工具并通过模拟 Co
       { windowsHide: true, encoding: 'utf8' }));
     assert.equal(report.name, pkg.name);
     assert.equal(report.components.mcpServers, 1);
-    assert.equal(report.components.skills, 1);
+    assert.equal(report.components.skills, 2);
     assert.equal(report.components.rules, 1);
   });
 });

@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { Config, Mode, TaskInput, ToolResult, StatusInput } from '../types.js';
+import type { Config, Mode, TaskInput, ToolResult, StatusInput, WaitInput } from '../types.js';
 import { clean, DEBUG_LOG_SOFT_LIMIT, HEARTBEAT_INTERVAL_MS, MAX_DEBUG_LOG_BYTES,
   MAX_DEBUG_LOG_PATH_CHARS } from '../shared/sanitize.js';
 import { captureCreatedAt, identityState, pidExists } from './identity.js';
@@ -360,21 +360,40 @@ export async function submitTask(config: Config, mode: Mode, input: TaskInput, s
   } catch (e) { return failure(e, file && path.basename(file)); }
 }
 
+export const DEFAULT_WAIT_MINUTES = 60;
+
+async function waitSlice(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return;
+  try { await sleep(ms, undefined, { signal }); }
+  catch { /* 取消信号到达时立即结束等待，无需暴露为状态异常。 */ }
+}
+
+function pollInterval(idleTicks: number): number {
+  if (idleTicks < 10) return 100;
+  if (idleTicks < 20) return 250;
+  if (idleTicks < 30) return 500;
+  return 1000;
+}
+
 async function wait(file: string, end: number, input?: StatusInput, signal?: AbortSignal,
   onProgress?: TaskProgressListener, validate?: (result: ToolResult) => void): Promise<ToolResult> {
   const initial = get(file);
   let task = initial;
   let revision = Number(task.revision) || 0;
   let notifiedAt = Date.now();
+  let idleTicks = 0;
   onProgress?.(present(task), false);
   while (task.status === 'RUNNING' && !task.errorCode && Date.now() < end && !signal?.aborted) {
     if (input?.wait_for === 'progress' && (initial.phase !== task.phase
       || task.progress.files >= initial.progress.files + 10 || task.progress.commands >= initial.progress.commands + 5)) break;
     if (input?.after_revision !== undefined && task.revision !== input.after_revision) break;
-    await sleep(Math.max(1, Math.min(100, end - Date.now())));
+    const remaining = end - Date.now();
+    await waitSlice(Math.max(1, Math.min(pollInterval(idleTicks), remaining)), signal);
+    if (signal?.aborted) break;
     task = get(file);
     const currentRevision = Number(task.revision) || 0;
     const changed = currentRevision !== revision;
+    idleTicks = changed ? 0 : idleTicks + 1;
     const heartbeat = !changed && Date.now() - notifiedAt >= HEARTBEAT_INTERVAL_MS;
     if (changed || heartbeat) {
       revision = currentRevision;
@@ -384,6 +403,23 @@ async function wait(file: string, end: number, input?: StatusInput, signal?: Abo
   }
   // 首次提交的回包可能在发送时丢失。只有调用方已经持有 ID 时才标记领取。
   return input?.task_id ? collect(file, task, input.view === 'summary', signal, validate) : present(task);
+}
+
+export async function waitTask(config: Config, input: WaitInput, signal?: AbortSignal,
+  onProgress?: TaskProgressListener, validate?: (result: ToolResult) => void): Promise<ToolResult> {
+  try {
+    const dir = directory(config);
+    const waitMs = Math.round((input.timeout_minutes ?? DEFAULT_WAIT_MINUTES) * 60_000);
+    const view = input.view ?? 'summary';
+    return await wait(
+      fileFor(dir, input.task_id),
+      Date.now() + waitMs,
+      { task_id: input.task_id, wait_for: 'terminal', view },
+      signal,
+      onProgress,
+      validate
+    );
+  } catch (e) { return failure(e, input.task_id); }
 }
 
 export async function taskStatus(config: Config, input: StatusInput, signal?: AbortSignal,

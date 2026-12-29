@@ -30,6 +30,12 @@ export interface StatusInput {
   after_revision?: number;
 }
 
+export interface WaitInput {
+  task_id: string;
+  timeout_minutes?: number;
+  view?: 'summary' | 'full';
+}
+
 export type ToolResult = Record<string, unknown>;
 export type Mode = 'ask' | 'code';
 

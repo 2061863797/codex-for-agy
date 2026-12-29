@@ -6,7 +6,7 @@ import { queryCodex } from '../codex/index.js';
 import { absolutePath, effortName, modelName } from '../config.js';
 import { errorTask, isPublicError, normalizeModels, normalizeQuota, normalizeTaskResult,
   normalizeTasks, RESULT_SCHEMA_VERSION, StatusEnvelopeSchema, summarizeTask, TaskResultSchema } from '../protocol/result.js';
-import { cancelTask, submitTask, taskStatus, type TaskProgressListener } from '../tasks/index.js';
+import { cancelTask, submitTask, taskStatus, waitTask, type TaskProgressListener } from '../tasks/index.js';
 import type { Config, StatusInput, TaskInput, ToolResult } from '../types.js';
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/);
@@ -33,6 +33,12 @@ const status = {
   wait_ms: z.number().int().min(0).max(60000).optional().describe('最长等待毫秒数，默认立即返回。'),
   after_revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional()
     .describe('仅用于按 revision 等待，传入上次返回的版本号。')
+};
+const waitArgs = {
+  task_id: id.describe('原任务的 taskId。'),
+  timeout_minutes: minutes().describe('本次后台等待上限（分钟），默认 60 分钟，上限 1440 分钟。到期仅返回当前状态，不中断任务。'),
+  view: z.enum(['summary', 'full']).optional()
+    .describe('默认 summary（仅唤醒不标记已领取，唤醒后再用 codex_status 的 full 领取完整结果）；传 full 则在终态直接领取。')
 };
 
 function invalid(error: string): ToolResult {
@@ -86,8 +92,13 @@ function reply(name: string, args: Record<string, unknown>, result: ToolResult):
   if (kind === 'models') return statusResult(kind, normalizeModels(result), result.status !== 'SUCCESS' || !!result.errorCode);
   if (kind === 'tasks') return statusResult(kind, normalizeTasks(result), result.status !== 'SUCCESS' || !!result.errorCode);
   const value = normalizeTaskResult(result, args.after_revision !== undefined && Number(result.revision) === args.after_revision);
-  return name === 'codex_status' ? statusResult('task', args.view === 'summary' || result.summary === true ? summarizeTask(value) : value, isPublicError(value))
-    : callResult(value);
+  if (name === 'codex_status' || name === 'codex_wait') {
+    const summary = name === 'codex_wait'
+      ? args.view !== 'full' || result.summary === true
+      : args.view === 'summary' || result.summary === true;
+    return statusResult('task', summary ? summarizeTask(value) : value, isPublicError(value));
+  }
+  return callResult(value);
 }
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
@@ -135,12 +146,12 @@ export function createServer(config: Config, version: string): McpServer {
     };
     calls.set(name, invoke);
     server.registerTool(name, {
-      description, inputSchema: schema, outputSchema: name === 'codex_status' ? StatusEnvelopeSchema : TaskResultSchema,
+      description, inputSchema: schema, outputSchema: name === 'codex_status' || name === 'codex_wait' ? StatusEnvelopeSchema : TaskResultSchema,
       annotations: {
-        readOnlyHint: name === 'codex_status' || name === 'codex_ask',
+        readOnlyHint: name === 'codex_status' || name === 'codex_wait' || name === 'codex_ask',
         destructiveHint: name === 'codex_code',
-        idempotentHint: name === 'codex_status' || name === 'codex_cancel_task',
-        openWorldHint: name !== 'codex_cancel_task'
+        idempotentHint: name === 'codex_status' || name === 'codex_wait' || name === 'codex_cancel_task',
+        openWorldHint: name !== 'codex_cancel_task' && name !== 'codex_wait'
       }
     }, (args, extra) => invoke(args, extra));
   }
@@ -162,6 +173,9 @@ export function createServer(config: Config, version: string): McpServer {
     + '首次提交即使同步完成也保留在列表中。按 task_id 默认 full 领取结果，summary 只查进度和状态。等待结果用 wait_for=terminal 和 wait_ms，等待进度用 progress，'
     + '等待版本变化用 revision 加 after_revision。RUNNING 时继续按同一 ID 查。', status,
     (args, signal, extra) => getStatus(config, args, signal, progressListener(extra)));
+  register('codex_wait', '后台等待指定任务进入终态或出现需要处理的错误（默认最长 60 分钟，不中断任务）。'
+    + '在 Antigravity 中默认以 background=always 后台运行并完成后自动唤醒；默认返回 summary 且不标记已领取，唤醒后再用 codex_status({ task_id, view: "full" }) 领取完整结果。',
+    waitArgs, (args, signal, extra) => waitTask(config, args, signal, progressListener(extra), validateTaskOutput));
   register('codex_cancel_task', '按 task_id 请求中断。确认终态前请继续查询，已完成的任务返回原结果，不还原文件。',
     { task_id: id }, (args, signal, extra) => cancelTask(config, args.task_id, signal, progressListener(extra), validateTaskOutput));
 

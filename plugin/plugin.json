@@ -2,12 +2,12 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-for-agy",
   "displayName": "Codex for agy",
-  "version": "1.1.0",
-  "description": "按你的要求将当前项目的只读分析或编码任务交给本机 Codex，支持进度查询、取消和会话续接。",
+  "version": "1.2.0",
+  "description": "按你的要求将当前项目的只读分析或编码任务交给本机 Codex，支持后台主动唤醒、进度查询、取消、会话续接与双模型分工协同。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "让 Codex 只读复核当前工作区的改动，按严重程度列出发现和依据。",
-    "查询 Codex 当前可用的模型和推理强度。",
-    "用 Codex 修复当前工作区失败的测试，再由你检查差异并验证。"
+    "用 Codex 修复当前工作区失败的测试，再由你检查差异并验证。",
+    "按 /codex-collab 分工协同推进当前项目：你负责规划、集成和验收，核心模块与代码审查交给 Codex。"
   ]
 }

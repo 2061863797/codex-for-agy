@@ -2,7 +2,13 @@
   "mcpServers": {
     "codex": {
       "command": "node",
-      "args": ["${PLUGIN_ROOT}/dist/index.js"]
+      "args": ["${PLUGIN_ROOT}/dist/index.js"],
+      "timeoutSeconds": -1,
+      "tools": {
+        "codex_wait": {
+          "background": "always"
+        }
+      }
     }
   }
 }

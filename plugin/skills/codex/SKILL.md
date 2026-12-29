@@ -17,12 +17,13 @@ description: 用户明确要求使用本机 Codex 时，委派只读分析、复
 
 ## 等待与找回结果
 
-结果协议为 `schemaVersion: 3`。提交和取消直接读取任务结果，`codex_status` 按 `kind` 识别查询类型，从 `data.status`、`data.errorCode` 等字段读取结果。预检失败时先处理报错。若 `managedProcess: "UNKNOWN"` 且仍在运行，继续按原任务 ID 核验。遇到 `TURN_START_UNCONFIRMED` 时，即使 `executionStarted: false` 也可能已经产生改动，核对原任务、会话和文件并向用户说明，禁止自动续接或重复提交。
+结果协议为 `schemaVersion: 3`。提交和取消直接读取任务结果，`codex_status` 与 `codex_wait` 按 `kind` 识别查询类型，从 `data.status`、`data.errorCode` 等字段读取结果。预检失败时先处理报错。若 `managedProcess: "UNKNOWN"` 且仍在运行，继续按原任务 ID 核验。遇到 `TURN_START_UNCONFIRMED` 时，即使 `executionStarted: false` 也可能已经产生改动，核对原任务、会话和文件并向用户说明，禁止自动续接或重复提交。
 
-1. 默认同步等待，将 `timeout_minutes` 设为小于宿主单次调用超时的值，未知时用 1 分钟。等待到期只切换为后台查询。仅当用户要求限制执行总时长时，才传 `execution_timeout_minutes`。
-2. 仅当用户指定异步或确有可并行处理的其他工作时，传 `async_mode: true` 并省略 `timeout_minutes`。单纯耗时长仍按同步流程处理。先说明并行分工，记录返回的 `taskId`。插件不会主动通知完成。
-3. 需要等待结果时，用 `codex_status` 传 `task_id`、`wait_for: "terminal"`、`wait_ms: 50000` 和 `view: "summary"`。仍在运行且未报错时继续等待，若仅关注阶段变化则用 `wait_for: "progress"`。出现错误先核对原因，避免高频轮询。摘要显示任务结束后，用原 `task_id` 和 `view: "full"` 领取完整结果。
-4. 连接中断、请求超时、无输出或找不到任务时，先查原 `taskId`。首次响应丢失时，给 `codex_status` 传 `view: "tasks"` 和原 `workspace_dir`，找回活动任务和未领取结果。同步完成的任务也会留在列表中，按 ID 领取完整终态后才移出。无法确认唯一匹配时向用户说明，禁止猜测 ID 或重复提交。
+1. 默认同步等待，将 `timeout_minutes` 设为小于宿主单次调用超时的值，未知时用 1 分钟。快任务直接返回结果；等待到期返回 `RUNNING` 和 `taskId` 时，任务仍在后台继续。仅当用户要求限制执行总时长时，才传 `execution_timeout_minutes`。
+2. 仅当用户指定异步或确有可并行处理的其他工作时，传 `async_mode: true` 并省略 `timeout_minutes`。单纯耗时长仍按同步流程处理。先说明并行分工，记录返回的 `taskId`。
+3. **后台主动唤醒（优先）**：任务进入 `RUNNING`（同步超时或异步提交）后，调用一次 `codex_wait({ task_id })`（默认最长等 60 分钟、不中断任务，且默认 `view: "summary"` 不写已领取标记）。在 Antigravity 中 `codex_wait` 会自动作为后台任务运行：你可以立刻并行做其他不冲突的工作，或直接结束本轮等待系统唤醒，避免循环轮询。收到唤醒且摘要显示终态后，用原 `task_id` 调 `codex_status({ task_id, view: "full" })` 领取完整结果。若 `timeout_minutes` 到期仍为 `RUNNING`，可再次调用 `codex_wait`；若 `STOPPING` 出现错误码提前唤醒，保留原 `taskId` 继续核验，禁止重提。
+4. **兜底查询**：若当前宿主未启用后台唤醒，或仅需短时探查，用 `codex_status` 传 `task_id`、`wait_for: "terminal"`、`wait_ms: 50000` 和 `view: "summary"`（仅看阶段变化用 `wait_for: "progress"`）。避免高频轮询。摘要显示终态后，再用 `view: "full"` 领取完整结果。
+5. 连接中断、请求超时、唤醒丢失、无输出或找不到任务时，先查原 `taskId`。首次响应丢失时，给 `codex_status` 传 `view: "tasks"` 和原 `workspace_dir`，找回活动任务和未领取结果。同步完成的任务以及仅做过 `summary` 等待的任务都会留在列表中，按 ID 领取完整终态后才移出。无法确认唯一匹配时向用户说明，禁止猜测 ID 或重复提交。
 
 ## 取消、续接与验收
 

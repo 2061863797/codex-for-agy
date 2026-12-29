@@ -121,13 +121,16 @@ test('CLI 版本、帮助、自检不启动模型，递归启动时拒绝', t =>
   assert.match(nested.stderr, /递归/);
 });
 
-test('stdio 发现四个工具，严格校验权限、等待参数与查询模式', async t => {
+test('stdio 发现五个工具，严格校验权限、等待参数与查询模式', async t => {
   const { connect, workspace_dir } = fixture(t);
   const client = await connect();
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(x => x.name).sort(), ['codex_ask', 'codex_cancel_task', 'codex_code', 'codex_status']);
+  assert.deepEqual(tools.map(x => x.name).sort(), ['codex_ask', 'codex_cancel_task', 'codex_code', 'codex_status', 'codex_wait']);
   assert.equal(tools.find(x => x.name === 'codex_ask')?.annotations?.readOnlyHint, true);
   assert.equal(tools.find(x => x.name === 'codex_code')?.annotations?.destructiveHint, true);
+  assert.equal(tools.find(x => x.name === 'codex_wait')?.annotations?.readOnlyHint, true);
+  assert.equal(tools.find(x => x.name === 'codex_wait')?.annotations?.idempotentHint, true);
+  assert.equal(tools.find(x => x.name === 'codex_wait')?.annotations?.openWorldHint, false);
   const args = { workspace_dir, prompt: 'task' };
   for (const bad of [
     { ...args, read_only: false }, { ...args, auto_approve: true }, { ...args, auto_approve: false },
@@ -144,6 +147,14 @@ test('stdio 发现四个工具，严格校验权限、等待参数与查询模�
     { task_id, wait_for: 'revision' }, { task_id, wait_for: 'terminal', after_revision: 12 },
     { task_id, wait_ms: 10 }, { task_id, after_revision: -1 }, { task_id: '../x' }
   ]) assert.equal((await call(client, 'codex_status', bad)).errorCode, 'INVALID_ARGUMENT');
+  for (const bad of [
+    {}, { task_id: '../x' }, { task_id, timeout_minutes: 0 }, { task_id, timeout_minutes: 1441 },
+    { task_id, view: 'tasks' }, { task_id, wait_ms: 1000 }
+  ]) {
+    const failed = await call(client, 'codex_wait', bad);
+    assert.equal(failed.kind, 'task');
+    assert.equal(failed.errorCode, 'INVALID_ARGUMENT');
+  }
   assert.equal((await call(client, 'codex_cancel_task', { task_id, workspace_dir })).errorCode, 'INVALID_ARGUMENT');
 });
 
@@ -650,4 +661,103 @@ test('携带 progressToken 时 codex_ask、codex_status 和 codex_cancel_task �
   )).structuredContent as { status: string };
   assert.equal(cancelled.status, 'CANCELLED');
   assert.ok(cancelMessages.length >= 1, JSON.stringify(cancelMessages));
+});
+
+test('codex_wait 默认以 summary 后台等待且不标记已领取，等待期间支持并发查询，full 视图直接领取', async t => {
+  const { connect, workspace_dir } = fixture(t);
+  const client = await connect();
+
+  const started = await call(client, 'codex_ask', { workspace_dir, prompt: '[slow]', async_mode: true });
+  assert.equal(started.status, 'RUNNING');
+  const taskId = String(started.taskId);
+
+  const waiting = call(client, 'codex_wait', { task_id: taskId, timeout_minutes: 1 });
+  const concurrent = await call(client, 'codex_status', { task_id: taskId, view: 'summary' });
+  assert.equal(concurrent.kind, 'task');
+  assert.ok(['RUNNING', 'SUCCESS'].includes(String(concurrent.status)));
+
+  const woken = await waiting;
+  assert.equal(woken.kind, 'task');
+  assert.equal(woken.summary, true);
+  assert.equal(woken.status, 'SUCCESS');
+  assert.equal('response' in (woken.data as Record<string, unknown>), false);
+
+  const uncollected = await call(client, 'codex_status', { view: 'tasks', workspace_dir });
+  assert.ok((uncollected.tasks as { taskId: string }[]).some(item => item.taskId === taskId));
+
+  const claimed = await call(client, 'codex_status', { task_id: taskId, view: 'full' });
+  assert.equal(claimed.status, 'SUCCESS');
+  assert.match(String(claimed.response), /mock response/);
+  const afterClaim = await call(client, 'codex_status', { view: 'tasks', workspace_dir });
+  assert.equal((afterClaim.tasks as { taskId: string }[]).some(item => item.taskId === taskId), false);
+
+  const second = await call(client, 'codex_ask', { workspace_dir, prompt: '[slow]', async_mode: true });
+  const secondId = String(second.taskId);
+  const fullWait = await call(client, 'codex_wait', { task_id: secondId, view: 'full', timeout_minutes: 1 });
+  assert.equal(fullWait.kind, 'task');
+  assert.equal(fullWait.status, 'SUCCESS');
+  assert.match(String(fullWait.response), /mock response/);
+  const afterFullWait = await call(client, 'codex_status', { view: 'tasks', workspace_dir });
+  assert.equal((afterFullWait.tasks as { taskId: string }[]).some(item => item.taskId === secondId), false);
+});
+
+test('codex_wait 预算到期不中断任务，支持请求取消与并发 codex_cancel_task 唤醒', async t => {
+  const { connect, workspace_dir } = fixture(t);
+  const client = await connect();
+
+  const started = await call(client, 'codex_ask', { workspace_dir, prompt: '[hang]', async_mode: true });
+  assert.equal(started.status, 'RUNNING');
+  const taskId = String(started.taskId);
+
+  const timedOutWait = await call(client, 'codex_wait', { task_id: taskId, timeout_minutes: 0.002 });
+  assert.equal(timedOutWait.kind, 'task');
+  assert.equal(timedOutWait.summary, true);
+  assert.equal(timedOutWait.status, 'RUNNING');
+
+  const abort = new AbortController();
+  const abortedWait = client.callTool(
+    { name: 'codex_wait', arguments: { task_id: taskId, timeout_minutes: 1 } },
+    CallToolResultSchema,
+    { signal: abort.signal }
+  );
+  setTimeout(() => abort.abort(), 80);
+  await assert.rejects(abortedWait);
+
+  const stillRunning = await call(client, 'codex_status', { task_id: taskId, view: 'summary' });
+  assert.equal(stillRunning.status, 'RUNNING');
+
+  const waitForCancel = call(client, 'codex_wait', { task_id: taskId, timeout_minutes: 1 });
+  const cancelled = await call(client, 'codex_cancel_task', { task_id: taskId });
+  assert.equal(cancelled.status, 'CANCELLED');
+  const woken = await waitForCancel;
+  assert.equal(woken.kind, 'task');
+  assert.equal(woken.summary, true);
+  assert.equal(woken.status, 'CANCELLED');
+});
+
+test('codex_wait 在 STOPPING 阶段出现错误码时提前唤醒且不写领取标记', async t => {
+  const { connect, env, workspace_dir } = fixture(t);
+  const dir = path.join(env.CODEX_FOR_AGY_STATE_DIR, 'jobs-v1');
+  mkdirSync(dir, { recursive: true });
+  const taskId = 'task_' + randomUUID();
+  const token = randomUUID();
+  const now = Date.now();
+  const record = {
+    token, pid: process.pid, workspaceDir: workspace_dir, taskId, mode: 'ask',
+    armed: true, startedAt: now - 5000, revision: 3, phase: 'STOPPING',
+    progress: { files: 0, commands: 0 }, autoApprove: false, readOnly: true,
+    executionStarted: true, status: 'RUNNING', errorCode: 'PROCESS_TERMINATION_UNCONFIRMED',
+    error: '等待确认进程退出。', managedProcess: 'UNKNOWN', lastObservedAt: now
+  };
+  writeFileSync(path.join(dir, taskId + '.workspace'), JSON.stringify({ taskId, token, workspaceDir: workspace_dir }));
+  writeFileSync(path.join(dir, taskId + '.json'), JSON.stringify(record));
+
+  const client = await connect();
+  const woken = await call(client, 'codex_wait', { task_id: taskId, timeout_minutes: 1 });
+  assert.equal(woken.kind, 'task');
+  assert.equal(woken.summary, true);
+  assert.equal(woken.status, 'RUNNING');
+  assert.equal(woken.currentPhase, 'STOPPING');
+  assert.equal(woken.errorCode, 'PROCESS_TERMINATION_UNCONFIRMED');
+  assert.equal(existsSync(path.join(dir, taskId + '.collected')), false);
 });
